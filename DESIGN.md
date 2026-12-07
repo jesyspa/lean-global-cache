@@ -100,7 +100,7 @@ Controls and their limits:
   `fs.protected_symlinks`.
 - **Self-update.** The timer that `admin/setup-standalone.sh` installs
   fast-forwards the owner's clone to the upstream `main`, runs its `test.sh` and
-  installs its CLI, all as `OWNER`. Whoever can push to that branch controls what
+  then its `deploy.sh`, all as `OWNER`. Whoever can push to that branch controls what
   runs as `OWNER`.
 
 These statements describe the code in this repository, not any host's active sudo
@@ -403,8 +403,9 @@ setup, for example a hook that marks backgrounded calls. Treating an unmarked
 call as foreground is the safe error: bailing costs a re-run, while a killed
 build leaves a half-written `.lake/build`. The call's timeout is not read.
 
-A bail prints the command to re-run and exits `BUILD_BAIL_CODE` (75), distinct
-from a build failure. `--wait`, `LEAN_CACHE_FORCE_WAIT=1` or a slot already held
+A bail prints the caller's command prefixed with `LEAN_CACHE_FORCE_WAIT=1`, so
+that the printed command builds when it runs in the background or with a long
+timeout, and exits `BUILD_BAIL_CODE` (75), distinct from a build failure. `--wait`, `LEAN_CACHE_FORCE_WAIT=1` or a slot already held
 by a parent make the build run instead. `use` applies the same rule before
 auto-installing a version; an explicit `install` never bails.
 
@@ -501,9 +502,9 @@ on a private library. When set, `deploy.sh` calls that library and, for a `BIN`
 in the system's shared binary directory, writes the executables to the output
 directory for the system to publish. Leave it unset otherwise.
 
-`admin/setup-standalone.sh` does not run `deploy.sh`. It and its self-update
-install only the CLI, so a host set up this way gets no shim even with
-`INSTALL_LAKE_SHIM=1`, and no group-writable log directory.
+`admin/setup-standalone.sh` and its self-update run `deploy.sh` as `OWNER`.
+Their `GROUP` is the owner's own group, so on such a host only `OWNER` can write
+to the event log directory, and other users' events are not recorded.
 
 `test.sh` uses stub `lake` and `elan` and no network; `test-real-lean.sh` checks
 seeding and package sharing with a real toolchain. See
@@ -516,5 +517,3 @@ User-facing ones are in
 
 - `post-commit` does not sweep: in a repository of several Lake projects whose
   root has no `lean-toolchain`, commits print no publish reminder.
-- The foreground bail message suggests re-running with a 10-minute timeout, but
-  an unchanged foreground call bails again whatever its timeout.

@@ -1,31 +1,30 @@
 # Testing
 
-Read this before adding a case to `test.sh` or when the deploy gate's runtime
-matters.
+Read this before you add a case to `test.sh` or change how long it runs.
+`test.sh` is the stub suite: it replaces `lake` with a stub and needs no
+network. `test-real-lean.sh` builds with a real Lean toolchain.
 
 ## Where it runs
 
-Both scripts need only bash, git, python3 and coreutils. On a host with the
-bots substrate library, `test.sh` re-runs itself in substrate's private
-scratch context and honours its test scopes; elsewhere, such as in CI
-(`.github/workflows/ci.yml`), it runs directly.
+Both scripts need only bash, git, python3 and coreutils, and CI
+(`.github/workflows/ci.yml`) runs both on Linux. On a host where the bots
+deployment library is installed (found through `BOTS_HOST_SOURCE_ROOT`,
+`BOTS_LIB` or its default path), both re-run themselves inside that library's
+private scratch directory; elsewhere they run directly.
 
 ## Tiers
 
-`test.sh` runs the push tier by default — what the deploy gate pays for on every
-deploy. `BOTS_RUN_SLOW=1 ./test.sh` adds the nightly tier, and is what a nightly
-runner invokes for full coverage. The push tier ends by naming how much it
-deferred.
+`test.sh` runs the push tier by default, which is what CI and deploys run. `BOTS_RUN_SLOW=1 ./test.sh` adds the nightly tier for full
+coverage. The push tier ends by saying how many cases it deferred.
 
 Two markers put a case in the nightly tier:
 
 - A whole group: add its name to `NIGHTLY_SUITES` instead of `SUITES`.
 - A single case: wrap it in `if slow "<description>"; then ... fi`.
 
-Defer a case when its end-to-end round-trip through the real CLI costs more than
-the deploy gate should pay and a push-tier case already covers the behaviour it
-exercises — the nightly case guards a variant, never the core path. Never defer
-a case to make a number.
+Defer a case only when its end-to-end run through the CLI is slow and a
+push-tier case already covers the same behaviour, so that the nightly case
+guards a variant and never the core path.
 
 ## Groups
 

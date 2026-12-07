@@ -259,108 +259,71 @@ usage() {
   cat >&2 <<EOF
 Usage: $PROG <command> [args]
 
-  install [--force] <version>
-                        Build & install a mathlib version into the shared cache.
-                        --force rebuilds a version already present.
-  uninstall <version>   Remove a version from the shared cache.
-  set-default-toolchain <version>
-                        Set the shared elan's default toolchain — what bare
-                        lean/lake use outside a project (inside one, the
-                        project's lean-toolchain wins). Must already be installed.
-  link <version>        Print the packages path to symlink a project's
-                        .lake/packages at.
-  use [version] [path]  Symlink .lake/packages of the project at <path> (default
-                        cwd) to the cache. Version defaults to the project's
-                        lean-toolchain. Auto-installs the version if it is not
-                        in the cache yet (set LEAN_CACHE_AUTO_INSTALL=0 to
-                        hard-fail instead); in a bounded foreground Claude Code
-                        call it bails with re-run instructions rather than start
-                        the multi-minute install.
-                        Also installs the overlay git hooks.
-                        If <path> is not itself a Lake project (missing a
-                        lakefile.toml/lakefile.lean of its own, whether or not
-                        it has a lean-toolchain pin) and no version is given,
-                        every Lake project found beneath it is overlaid instead
-                        — e.g. a repo of several Lake projects with none at its
-                        root.
-                        Links a cached package only when the project's
-                        lake-manifest.json pins the cached revision; any other
-                        package stays project-local and Lake fetches it.
-  unuse [path]          Undo \`use\`: remove the shared package links and
-                        lean-cache's git hooks. Leaves .lake/build alone.
-  status [path]         Show which packages the project shares, why others are
-                        not shared, and the overlay, hook and warm-build state.
-                        Read-only.
-  refresh [path]        Re-overlay only if the project's toolchain or
-                        lake-manifest.json changed since the last overlay (a
-                        cheap no-op otherwise). This is what the git hooks
-                        call. Same multi-project fallback as \`use\` when
-                        <path> isn't itself a Lake project.
-  seed-build [path]     Seed .lake/build from a stored warm build when HEAD
-                        exactly matches a stored (commit, toolchain) build,
-                        replacing any existing build. A no-op when none is
-                        stored. Called automatically by \`use\` / \`refresh\` /
-                        the post-checkout hook. Same multi-project fallback.
-  publish-build [path]  Build the project to completion and store its warm
-                        .lake/build for the current (commit, toolchain), so
-                        future fresh worktrees can be seeded from it. Same
-                        multi-project fallback — publishes every discovered
-                        project in turn, each a full build.
-  build [--wait] [path] [args]
-                        Run \`lake build [args]\` under the shared build policy —
-                        the same path bare \`lake build\` takes via the installed
-                        \`lake\` shim. Warm/incremental builds run immediately;
-                        cold/full builds serialize on a host slot (at most
-                        LEAN_CACHE_BUILD_SLOTS, default 2) and run to completion,
-                        except in a bounded foreground Claude Code call, where
-                        they bail with re-run instructions.
-                        --wait (or LEAN_CACHE_FORCE_WAIT=1) blocks to completion
-                        regardless of mode. A bare-word first arg is a lake
-                        target; a path must be \`.\` or contain a slash.
-  clean [path]          Remove the worktree's project build (.lake/build) to
-                        reset it to a cold state, e.g. before a reused worktree
-                        is handed to a new tenant. Leaves the package overlay
-                        (.lake/packages) in place. A no-op off a Lake project —
-                        except a directory with Lake projects beneath it, which
-                        cleans each of those instead.
+A [path] defaults to the current directory. When it is not itself a Lake
+project, use, unuse, refresh, seed-build, publish-build and clean act on
+every Lake project beneath it.
+
+Using the cache in a project
+  use [--clean] [version] [path]
+                        Link the cached packages that the project's
+                        lake-manifest.json pins at the cached revision and
+                        URL, install the git hooks, and restore a stored build
+                        of this commit. Installs a missing version first, or
+                        exits 75 in a foreground Claude Code call.
+                        --clean deletes .lake/packages before linking.
+  unuse [path]          Remove the package links and lean-cache's git hooks.
+  status [path]         Show what is shared, why the rest is not, and the hook
+                        and stored-build state.
+  refresh [path]        Repeat \`use\` if the toolchain or manifest changed
+                        since the last one; otherwise only run seed-build.
+                        The git hooks call this.
+
+Builds
+  build [--wait] [path] [lake args]
+                        Run \`lake build\`. A cold full build waits for one of
+                        LEAN_CACHE_BUILD_SLOTS host-wide slots (default 2); in
+                        a foreground Claude Code call it exits 75 instead,
+                        unless --wait or LEAN_CACHE_FORCE_WAIT=1 is given.
+                        A path must be . or contain a slash; other arguments
+                        go to lake.
+  publish-build [path]  Build, then store .lake/build for this commit so other
+                        worktrees at the same commit can start from it.
+  seed-build [path]     Replace .lake/build with the stored build of this
+                        commit, if there is one.
+  clean [path]          Remove .lake/build.
   prune-builds [--keep-days N]
-                        Rotate the warm-build store: keep the newest build per
-                        (repo, project, toolchain) indefinitely, drop any other older than
-                        N days (default $BUILD_KEEP_DAYS). Runs after each publish,
-                        and opportunistically (at most once a day) at the end of
-                        \`use\`.
-  slots                 Report the state of the host build slots (free/held, and
-                        the holder when it can be identified) — answers "why is
-                        my build queued". Read-only, no privilege.
-  commit-hint [path]    Print the post-commit reminder that the warm build can be
-                        published for reuse. This is what the post-commit git hook
-                        calls; not meant to be run by hand.
-  fix-filemode          Set core.fileMode=false on every installed package repo
-                        so the read-only cache's normalized exec bits stop
-                        showing as \`lake build\` "local changes" warnings. New
-                        installs do this automatically; this backfills old ones.
-  fix-perms [version]   Re-seal package trees read-only for everyone, owner
-                        included, over every installed version, or just one.
-                        The remedy for verify's writable-path FAIL and
-                        unsealed-tree warning.
-                        Owner-only. Covers the lake cache, not elan's tree.
-  list                  List installed versions with disk usage.
-  resolve <version>     Print the normalized toolchain / rev / slug for a
-                        version string (no side effects).
-  config                Print the resolved settings (owner, group, root, bin,
-                        build store, toolchain store).
-  check-env             Check that this user's environment is wired to the cache
-                        (toolchain on PATH, cache readable, repos git-trusted).
-  verify                Read-only sweep of the shared cache's invariants: oleans
-                        present, no group/other-writable paths, everything owned
-                        by OWNER, fileMode untracked, elan toolchains and cache
-                        dirs in sync, no stale install scratch. Unprivileged,
-                        never mutates anything, cron-friendly. ok/warn/FAIL
-                        output like check-env; exits 0 clean or warnings-only,
-                        1 on any FAIL.
-  stats [--since DAYS]  Summarize the event log over the last DAYS (default 7):
-                        per-event counts, seed hit rate, build durations, slot
-                        waits. Read-only, no privilege.
+                        Keep the newest stored build per repository, project
+                        and toolchain, and drop other builds older than N days
+                        (default $BUILD_KEEP_DAYS).
+  slots                 Show which build slots are free and who holds the
+                        others.
+
+Managing the cache
+  install [--force] <version>
+                        Download and build a Mathlib release into the cache.
+                        --force rebuilds an installed one.
+  uninstall <version>   Remove a release.
+  list                  Show installed releases and their sizes.
+  set-default-toolchain <version>
+                        Set the cache elan's default toolchain, which applies
+                        outside any project. The version must be installed.
+  fix-perms [version]   Make the package trees read-only again, for the owner
+                        too.
+  fix-filemode          Set core.fileMode=false in every cached package repo,
+                        so that lake build does not report the cache's file
+                        modes as local changes.
+
+Diagnostics
+  config                Print the resolved settings.
+  check-env             Check that your toolchain and git are set up for the
+                        cache.
+  verify                Check that the cache is complete, read-only and owned
+                        by OWNER. Exits 1 on a failure.
+  stats [--since DAYS]  Summarize the event log (default: last 7 days).
+  resolve <version>     Print the normalized toolchain, revision and slug.
+  link <version>        Print the cache's packages directory for a version.
+  commit-hint [path]    Print the post-commit reminder (the post-commit hook
+                        calls this).
 
 Version accepts: 4.30  4.30.0  v4.30.0  leanprover/lean4:v4.30.0  4.30.0-rc2
 EOF
@@ -895,7 +858,8 @@ in_bounded_foreground() {
 #     block (force-wait, or anything in_bounded_foreground rejects — the
 #     wake-on-completion path), but in a bounded foreground call they bail with
 #     instructions rather than be killed mid-build.
-# RERUN_HINT (set by the caller) is the exact command to re-run on a bail.
+# RERUN_HINT (set by the caller) is the command the caller typed; a bail prints
+# it prefixed with LEAN_CACHE_FORCE_WAIT=1.
 run_build_policied() { # args: proj who [lake build args...]
   local proj="$1" who="$2"; shift 2
 
@@ -913,10 +877,9 @@ run_build_policied() { # args: proj who [lake build args...]
   fi
   if in_bounded_foreground; then
     {
-      echo "$who: cold full build of $proj will exceed this call's ~2-minute foreground limit; not building."
-      echo "  Re-run it backgrounded (you'll be woken on completion) or with a 10-minute timeout:"
-      echo "    ${RERUN_HINT:-lake build}"
-      echo "  Or set LEAN_CACHE_FORCE_WAIT=1 to block to completion regardless of mode."
+      echo "$who: cold full build of $proj not started: it would outlast a foreground Claude Code call."
+      echo "  Run this in the background, or with a timeout of 10 minutes or more:"
+      echo "    LEAN_CACHE_FORCE_WAIT=1 ${RERUN_HINT:-lake build}"
     } >&2
     log_event bail where=build
     exit "$BUILD_BAIL_CODE"
@@ -2344,9 +2307,6 @@ cmd_build() {
     || die "$proj is not a Lake project (no lakefile)"
 
   [[ "$wait" -eq 1 ]] && export LEAN_CACHE_FORCE_WAIT=1
-  # The command to re-run on a foreground bail: `lake build …` when we were
-  # reached through the shim (what the instance actually typed), else the
-  # explicit `lean-cache build …`.
   if [[ -n "${LEAN_CACHE_FROM_SHIM:-}" ]]; then
     RERUN_HINT="lake build${orig[*]:+ ${orig[*]}}"
   else

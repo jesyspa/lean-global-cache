@@ -1,6 +1,7 @@
 ---
 name: lean-global-cache
 description: Share one read-only Mathlib checkout and its prebuilt oleans across git worktrees and parallel Lean builds with the `lean-cache` CLI. Use when creating or switching git worktrees of a Lean/Lake project, provisioning Mathlib for a new checkout, when Lake cannot find Mathlib or tries to re-clone a dependency, when running several `lake build`s at once, or when `.lake/packages` holds symlinks into a shared cache.
+license: Apache-2.0
 compatibility: Linux or macOS with bash, git and elan. Needs the lean-cache script from https://github.com/jesyspa/lean-global-cache; network access only to install a Mathlib version.
 ---
 

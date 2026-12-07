@@ -1418,14 +1418,12 @@ check "warm build exits 0"                      "0" "$rc"
 check "warm build takes no slot"                "no" \
   "$(printf '%s' "$out" | grep -q 'build slot' && echo yes || echo no)"
 
-# (b) Cold build in a bounded foreground call bails: it does NOT build, exits the
-# distinct bail code, and prints actionable re-run instructions.
+# (b) Cold build in a bounded foreground call bails: it does NOT build, and exits
+# the distinct bail code.
 : > "$TMP/pol.log"
 out="$(PATH="$STUB:$PATH" CLAUDE_BASH_MODE=foreground LAKE_LOG="$TMP/pol.log" "$CLI" build "$CP" 2>&1)" && rc=0 || rc=$?
 check "cold foreground build runs no lake"       "0" "$(grep -c '^lake build' "$TMP/pol.log" 2>/dev/null)"
 check "cold foreground build bails, code 75"     "75" "$rc"
-check "cold foreground bail explains re-run"     "yes" \
-  "$(printf '%s' "$out" | grep -q 'backgrounded' && echo yes || echo no)"
 
 # (c) Cold build with an explicit background mode queues and builds to completion.
 : > "$TMP/pol.log"; rc=0
@@ -1450,8 +1448,12 @@ out="$(env -u CLAUDE_BASH_MODE CLAUDECODE=1 PATH="$STUB:$PATH" LAKE_LOG="$TMP/po
        "$CLI" build "$CP" 2>&1)" && rc=0 || rc=$?
 check "unstamped under CLAUDECODE runs no lake"   "0" "$(grep -c '^lake build' "$TMP/pol.log" 2>/dev/null)"
 check "unstamped under CLAUDECODE bails, code 75" "75" "$rc"
-check "unstamped bail explains re-run"            "yes" \
-  "$(printf '%s' "$out" | grep -q 'backgrounded' && echo yes || echo no)"
+rerun="$(printf '%s\n' "$out" | tail -n 1)"
+: > "$TMP/pol.log"; rc=0
+env -u CLAUDE_BASH_MODE CLAUDECODE=1 PATH="$REPO_DIR/bin:$STUB:$PATH" LAKE_LOG="$TMP/pol.log" \
+  bash -c "$rerun" >/dev/null 2>&1 || rc=$?
+check "the bail's printed re-run builds in the same mode" "1" "$(grep -c '^lake build' "$TMP/pol.log" 2>/dev/null)"
+check "the bail's printed re-run exits 0"                 "0" "$rc"
 
 # The stamp wins over CLAUDECODE: a backgrounded harness call still builds.
 : > "$TMP/pol.log"; rc=0

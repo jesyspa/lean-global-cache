@@ -1,36 +1,38 @@
-# admin/ — one-time root setup
+# One-time root setup for a shared host
 
-These scripts are only needed on **multi-user (shared-writer) hosts**. A
-single-user host skips them entirely — the built-in defaults make the current
-user the owner, so no sudo rule is needed.
+A personal cache needs none of this. On a shared host, one owner account
+(`OWNER`) writes the cache, and members of a group (`GROUP`) read it and run
+the owner-only commands through a sudo rule. These scripts set that up. They
+read `OWNER`, `GROUP`, `ROOT` and `BIN` from the same config as the CLI.
 
-The scripts read `OWNER`, `GROUP`, `ROOT`, and `BIN` from the config
-(`/etc/lean-cache/lean-cache.conf` or `LEAN_CACHE_*` env vars), so they
-automatically use the same values as the CLI. See
-[`lean-cache.conf.example`](../lean-cache.conf.example) for the settings.
+[`setup-standalone.sh`](setup-standalone.sh) is the one-run alternative for a
+fresh host. It creates the owner, writes the config, installs elan and the
+CLI, and installs a sudo rule that lets every local user, not just a group,
+run `install` and `uninstall` as the owner. It also installs an hourly timer
+that updates the CLI from this repository.
 
-For a shared host, run these scripts once, by hand, when adopting this repo.
-Order:
+The manual steps are:
 
-1. `sudo ./admin/install-config.sh` — install `/etc/lean-cache/lean-cache.conf`
-   from [`lean-cache.conf.example`](../lean-cache.conf.example), then edit it to
-   this host's values. Do this **first**: until the config exists the CLI and the
-   other admin scripts fall back to single-user defaults (the calling user and
-   `$HOME/.local/share`), which is wrong for a shared cache.
+1. Create the `OWNER` account and `GROUP`, and add the users who will run
+   Lean to `GROUP`.
+2. Run `sudo ./admin/install-config.sh`. It copies
+   [`lean-cache.conf.example`](../lean-cache.conf.example) to
+   `/etc/lean-cache/lean-cache.conf` and leaves an existing file alone. Edit
+   the copy to this host's values before the next step, because until it
+   exists the CLI and the other scripts fall back to personal-cache defaults:
+   the calling user as owner, and a cache under their home.
+3. Run `sudo ./admin/install-sudoers.sh`. It installs
+   `/etc/sudoers.d/lean-cache`, which lets members of `GROUP` run
+   `lean-cache install`, `uninstall`, `set-default-toolchain`, `fix-filemode`
+   and `fix-perms` as `OWNER`, with a reset environment.
+4. Run `./deploy.sh` as `OWNER`. It installs the CLI to `BIN` and creates the
+   cache tree, and it never needs root.
 
-2. `sudo ./admin/migrate-ownership.sh` — take ownership of the existing cache
-   tree as OWNER, drop pre-4.28 versions, strip the per-file ACLs, and remove
-   group/other write. Best done at a quiet moment: anything that was writing
-   into the shared cache will start failing after this (which is the point —
-   the cache is now read-only to consumers).
-
-3. `sudo ./admin/install-sudoers.sh` — install `/etc/sudoers.d/lean-cache`
-   so any GROUP-member user can run `lean-cache install`/`uninstall`/
-   `set-default-toolchain`/`fix-filemode`/`fix-perms` as OWNER.
-   The file also sets `env_reset` and `secure_path` for the binary. Re-run this
-   step on hosts whose sudoers file predates that `Defaults` line.
-
-After all three, deploy the repo through the hostbot deploy-handler as usual;
-`deploy.sh` installs the CLI. Then run `lean-cache fix-perms` as OWNER: the
-migration leaves package trees owner-writable, and `fix-perms` seals them
-read-only for the owner too (`lean-cache verify` warns until it has run).
+When `ROOT` already holds a cache that other users can write, run
+`sudo ./admin/migrate-ownership.sh` between steps 3 and 4. It deletes the
+versions listed in its `DROP` array, so edit that list first. It then makes
+`OWNER` own the tree, removes ACLs and write access for everyone else, and
+leaves the tree writable by `OWNER`. Run it while no builds are running,
+because anything still writing into the cache starts failing. Afterwards, run
+`lean-cache fix-perms` as `OWNER` to make the package trees read-only for the
+owner too; `lean-cache verify` warns until you do.

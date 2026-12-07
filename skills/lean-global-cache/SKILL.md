@@ -29,7 +29,7 @@ If `lean-cache` is missing, use stock Lake (`lake exe cache get`, then
 asks. Install for the user only, never system-wide:
 
 ```bash
-install -m 0755 bin/lean-cache ~/.local/bin/lean-cache   # from a checkout of the repo
+./deploy.sh   # in a checkout of the repo: installs ~/.local/bin/lean-cache
 ```
 
 Do not run the scripts in `admin/`, `sudo`, or anything that edits `/etc`. On a

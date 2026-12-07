@@ -33,7 +33,7 @@ matches its `lean-toolchain`, for example `rev = "v4.30.0"` with
 `leanprover/lean4:v4.30.0`.
 
 ```bash
-install -m 0755 bin/lean-cache ~/.local/bin/lean-cache    # from a checkout of this repo
+./deploy.sh             # in a checkout of this repo: installs ~/.local/bin/lean-cache
 cd ~/src/my-mathlib-project
 lean-cache use          # the first run installs that Mathlib release, which takes minutes
 lake build
@@ -44,8 +44,9 @@ lean-cache status       # what is shared, and why anything is not
 
 `~/.local/bin` must be on your `PATH`. This sets up a personal cache in
 `~/.local/share/lean-global-cache`. A personal cache uses your existing elan,
-needs no config file and never runs sudo. `lean-cache check-env` shows how
-your toolchain resolves.
+needs no config file and never runs sudo. To update, pull this repository and
+run `./deploy.sh` again. `lean-cache check-env` shows how your toolchain
+resolves.
 
 ## What it guarantees
 
@@ -208,12 +209,11 @@ command to run in the background instead; `--wait` or
 `LEAN_CACHE_FORCE_WAIT=1` builds anyway.
 
 The optional `lake` shim sends bare `lake build` through the same queue.
-Install it only if nothing else owns `lake` in that directory, and keep the
-directory ahead of elan's on `PATH`:
-
-```bash
-[ -e ~/.local/bin/lake ] || install -m 0755 bin/lake-shim ~/.local/bin/lake
-```
+`INSTALL_LAKE_SHIM=1 ./deploy.sh` installs it as `~/.local/bin/lake`, and
+refuses when a `lake` that it did not install is already there. Keep
+`~/.local/bin` ahead of elan's directory on `PATH`. A later `./deploy.sh`
+without the setting removes the shim, so put `INSTALL_LAKE_SHIM=1` in
+`~/.config/lean-cache/lean-cache.conf` to keep it.
 
 ## Configuration
 

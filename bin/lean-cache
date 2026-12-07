@@ -1,23 +1,22 @@
 #!/bin/bash
 # lean-cache — manage the shared Lean/mathlib package cache.
 #
-# The cache is single-writer: every file is owned by OWNER and is NOT
-# group-writable, so consumers can only read it and can never clobber it.
-# Mutating subcommands (install/uninstall) therefore re-exec themselves as
-# OWNER via sudo (see admin/install-sudoers.sh); read-only subcommands
-# (link/use/list/resolve) run as any group-member user.
+# The cache is single-writer: every file is owned by OWNER, and package trees
+# are read-only to everyone, OWNER included. Owner-only subcommands (install,
+# uninstall, fix-perms, ...) re-exec themselves as OWNER via sudo (see
+# admin/install-sudoers.sh); the rest run as the calling user.
 #
 # Layout it manages (paths under the configured cache root):
-#   <root>/elan/                      ELAN_HOME (lean toolchains)
 #   <root>/lakes/<slug>/packages/     per-version package cache
+#   <root>/elan/                      ELAN_HOME, unless ELAN_DIR names another
+#                                     or the cache is the default personal one
 # where <slug> is the toolchain version with dots->dashes, e.g. v4-30-0.
-# Default root on the fleet: /opt/bots/lean.
-# Default root for a single-user host: $HOME/.local/share/lean-global-cache.
+# Default root: $HOME/.local/share/lean-global-cache.
 #
-# Consumers point a project's .lake/packages symlink at
-#   <root>/lakes/<slug>/packages
-# (use `lean-cache use` to set that up). Their own build artifacts live in the
-# project-local .lake/build, so read-only access to the cache is sufficient.
+# `lean-cache use` makes a project's .lake/packages a real directory holding
+# one symlink per cached package that the project's lake-manifest.json pins at
+# the cached revision. The project's own build artifacts live in its
+# .lake/build, so read-only access to the cache is sufficient.
 
 set -euo pipefail
 
@@ -47,6 +46,8 @@ fi
 CONFIG_FILE="$_conf"          # the config file in effect, empty if none (check-env reports it)
 unset _c _conf
 
+_root_configured=0
+[[ -n "${LEAN_CACHE_ROOT:-}" || -n "${ROOT:-}" ]] && _root_configured=1
 OWNER="${LEAN_CACHE_OWNER:-${OWNER:-$(id -un)}}"
 GROUP="${LEAN_CACHE_GROUP:-${GROUP:-$(id -gn)}}"
 ROOT="${LEAN_CACHE_ROOT:-${ROOT:-${XDG_DATA_HOME:-$HOME/.local/share}/lean-global-cache}}"
@@ -67,7 +68,22 @@ SELF="$(realpath "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")"
 BIN="${LEAN_CACHE_BIN:-${BIN:-$SELF}}"
 
 LAKES="$ROOT/lakes"
-export ELAN_HOME="$ROOT/elan"
+# Toolchain store. A configured ROOT (a shared host) keeps toolchains under it,
+# so every user resolves the same owner-controlled elan. The default personal
+# cache reuses the caller's own elan rather than a second toolchain store.
+if [[ -n "${LEAN_CACHE_ELAN_DIR:-${ELAN_DIR:-}}" ]]; then
+  _elan="${LEAN_CACHE_ELAN_DIR:-$ELAN_DIR}"
+elif [[ "$_root_configured" -eq 1 ]]; then
+  _elan="$ROOT/elan"
+else
+  _elan="${ELAN_HOME:-$HOME/.elan}"
+fi
+export ELAN_HOME="$_elan"
+# 1 when the toolchain store belongs to the cache, so uninstall and verify may
+# manage it; 0 when it is the caller's own elan.
+CACHE_OWNS_ELAN=0
+[[ "$ELAN_HOME" == "$ROOT/elan" ]] && CACHE_OWNS_ELAN=1
+unset _elan _root_configured
 CALLER_PATH="$PATH"          # the caller's PATH, before we prepend the shared elan
 PATH="$ELAN_HOME/bin:$PATH"
 
@@ -169,32 +185,54 @@ MUTEX_DIR=""
 release_mutex() {
   [[ -z "$MUTEX_DIR" ]] || rmdir "$MUTEX_DIR" 2>/dev/null || true
 }
-acquire_mutex() { # arg: lock-file path
+# Seconds a contended mutex waits before giving up. 0 fails at once.
+lock_wait_secs() { # arg: default
+  local w="${LEAN_CACHE_LOCK_WAIT:-$1}"
+  [[ "$w" =~ ^[0-9]+$ ]] || w="$1"
+  printf '%s' "$w"
+}
+# Take the mutex at $1 in mode $2 (shared|exclusive), waiting up to $3 seconds.
+# Returns 1 when it stays busy. Without flock(1) every holder is exclusive.
+acquire_mutex() { # args: lock-file path, shared|exclusive, max wait seconds
+  local path="$1" mode="${2:-exclusive}" wait="${3:-0}" flag=-x waited=0
+  [[ "$mode" == shared ]] && flag=-s
   if have_flock; then
-    { exec 9>"$1"; } 2>/dev/null || return 1
-    flock -n 9 || { log "lock busy: $1; retry this operation"; return 1; }
-  else
-    warn_no_flock_mutex "$1"
-    mkdir "$1.d" 2>/dev/null || {
-      log "lock busy: $1.d; retry, or remove this directory only after confirming its holder has exited"
-      return 1
-    }
-    MUTEX_DIR="$1.d"
-    trap release_mutex EXIT
+    { exec 9>"$path"; } 2>/dev/null || return 1
+    flock -n "$flag" 9 && return 0
+    if [[ "$wait" -gt 0 ]]; then
+      log "waiting for lock $path (up to ${wait}s; another lean-cache operation holds it)"
+      flock -w "$wait" "$flag" 9 && return 0
+    fi
+    log "lock busy: $path after ${wait}s"
+    return 1
   fi
+  warn_no_flock_mutex "$path"
+  until mkdir "$path.d" 2>/dev/null; do
+    if [[ "$waited" -ge "$wait" ]]; then
+      log "lock busy: $path.d after ${wait}s"
+      return 1
+    fi
+    [[ "$waited" -gt 0 ]] || log "waiting for lock $path.d (up to ${wait}s)"
+    sleep 1; waited=$((waited + 1))
+  done
+  MUTEX_DIR="$path.d"
+  trap release_mutex EXIT
 }
 
-# Readers, publishers and pruning share one store mutex. Keep the critical
-# section short: builds run before acquiring it. Call in a subshell so fd 9
-# closes on return, including when this command is called from use/refresh.
-lock_build_store() {
+# Seeders read the store under a shared lock; publishing and pruning take it
+# exclusively. Builds and snapshot copies run before the exclusive section, so
+# holders keep it briefly. Call in a subshell so fd 9 closes on return,
+# including when this command is called from use/refresh.
+lock_build_store() { # args: shared|exclusive [max wait seconds]
   mkdir -p "$BUILDS" || return 1
-  acquire_mutex "$BUILDS/.store.lock"
+  acquire_mutex "$BUILDS/.store.lock" "$1" "${2:-$(lock_wait_secs 300)}"
 }
 
+# Installs hold this for minutes, so a waiter's default matches the build-slot
+# wait.
 lock_version() {
   mkdir -p "$LAKES" || return 1
-  acquire_mutex "$LAKES/.$SLUG.lock"
+  acquire_mutex "$LAKES/.$SLUG.lock" exclusive "$(lock_wait_secs 3600)"
 }
 
 # Count non-empty lines in $1 without a printf|grep -c fork.
@@ -245,11 +283,19 @@ Usage: $PROG <command> [args]
                         every Lake project found beneath it is overlaid instead
                         — e.g. a repo of several Lake projects with none at its
                         root.
-  refresh [path]        Re-overlay only if the live overlay's toolchain differs
-                        from the project's lean-toolchain (a cheap no-op
-                        otherwise). This is what the git hooks call. Same
-                        multi-project fallback as \`use\` when <path> isn't
-                        itself a Lake project.
+                        Links a cached package only when the project's
+                        lake-manifest.json pins the cached revision; any other
+                        package stays project-local and Lake fetches it.
+  unuse [path]          Undo \`use\`: remove the shared package links and
+                        lean-cache's git hooks. Leaves .lake/build alone.
+  status [path]         Show which packages the project shares, why others are
+                        not shared, and the overlay, hook and warm-build state.
+                        Read-only.
+  refresh [path]        Re-overlay only if the project's toolchain or
+                        lake-manifest.json changed since the last overlay (a
+                        cheap no-op otherwise). This is what the git hooks
+                        call. Same multi-project fallback as \`use\` when
+                        <path> isn't itself a Lake project.
   seed-build [path]     Seed .lake/build from a stored warm build when HEAD
                         exactly matches a stored (commit, toolchain) build,
                         replacing any existing build. A no-op when none is
@@ -293,14 +339,16 @@ Usage: $PROG <command> [args]
                         so the read-only cache's normalized exec bits stop
                         showing as \`lake build\` "local changes" warnings. New
                         installs do this automatically; this backfills old ones.
-  fix-perms [version]   Re-normalize cache permissions (owner-writable, group/
-                        other read-only) over every installed version, or just
-                        one. The remedy for verify's group/other-writable FAIL.
+  fix-perms [version]   Re-seal package trees read-only for everyone, owner
+                        included, over every installed version, or just one.
+                        The remedy for verify's writable-path FAIL and
+                        unsealed-tree warning.
                         Owner-only. Covers the lake cache, not elan's tree.
   list                  List installed versions with disk usage.
   resolve <version>     Print the normalized toolchain / rev / slug for a
                         version string (no side effects).
-  config                Print the four resolved config values (owner/group/root/bin).
+  config                Print the resolved settings (owner, group, root, bin,
+                        build store, toolchain store).
   check-env             Check that this user's environment is wired to the cache
                         (toolchain on PATH, cache readable, repos git-trusted).
   verify                Read-only sweep of the shared cache's invariants: oleans
@@ -365,6 +413,136 @@ toolchain_installed() { # arg: toolchain
     [[ "${line% (default)}" == "$1" ]] && return 0
   done < <(elan toolchain list 2>/dev/null)
   return 1
+}
+
+# Print the git dependencies a Lake manifest pins, one "name<TAB>rev<TAB>url"
+# line each, then a "packagesDir<TAB>dir" line when the manifest records one.
+# Path dependencies are omitted. Returns 1 when the file is unreadable.
+manifest_git_revs() { # arg: lake-manifest.json
+  [[ -r "$1" ]] || return 1
+  awk '
+  BEGIN { RS = "\001" }
+  {
+    s = $0; n = length(s); d = 0; expect_key = 0; pk = 0; rec = 0
+    for (i = 1; i <= n; i++) {
+      c = substr(s, i, 1)
+      if (c == "\"") {
+        j = i + 1; v = ""
+        while (j <= n) {
+          ch = substr(s, j, 1)
+          if (ch == "\\") { v = v substr(s, j, 2); j += 2; continue }
+          if (ch == "\"") break
+          v = v ch; j++
+        }
+        i = j
+        if (expect_key) { key[d] = v; expect_key = 0; continue }
+        if (d == 1 && key[1] == "packagesDir") pdir = v
+        if (rec && d >= rec) {
+          if (key[d] == "name") nm = v
+          else if (key[d] == "rev") rv = v
+          else if (key[d] == "type") ty = v
+          else if (key[d] == "url") ur = v
+        }
+      } else if (c == "{") {
+        d++; st[d] = "{"; expect_key = 1; key[d] = ""
+        if (pk && d == pk + 1) { rec = d; nm = ""; rv = ""; ty = ""; ur = ""; path = 0 }
+      } else if (c == "[") {
+        d++; st[d] = "["; key[d] = ""
+        if (d == 2 && key[1] == "packages") pk = d
+      } else if (c == "}" || c == "]") {
+        if (rec && d == rec) { if (nm != "" && (ty == "git" || ty == "") && !path) print nm "\t" rv "\t" ur; rec = 0 }
+        if (d == pk) pk = 0
+        d--
+      } else if (c == ",") {
+        if (st[d] == "{") expect_key = 1
+      } else if (c == ":") {
+        if (rec && d == rec && key[d] == "path") path = 1
+      }
+    }
+  }
+  END { if (pdir != "") print "packagesDir\t" pdir }' "$1"
+}
+
+# Print the commit checked out in the git repo at $1. Reads .git/HEAD directly
+# when HEAD is detached, as Lake leaves its dependency checkouts.
+head_rev() { # arg: repo dir
+  local h=""
+  [[ -f "$1/.git/HEAD" ]] && { IFS= read -r h < "$1/.git/HEAD" || true; } 2>/dev/null
+  if [[ "$h" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then printf '%s' "$h"; return 0; fi
+  git -c safe.directory='*' -C "$1" rev-parse HEAD 2>/dev/null
+}
+
+# Decide which packages of $2 (one version's shared packages dir) the project
+# at $1 may link. Sets PLAN_LINK to the packages whose lake-manifest.json
+# revision and URL equal the cached checkout's HEAD and origin, and whose
+# shared dependencies are linked too, and PLAN_NOTES to one line per cached package that stays project-local,
+# with the reason. Lake clones its own copy of every package not linked.
+plan_overlay() { # args: proj shared-packages-dir
+  local proj="$1" shared="$2" manifest="$1/lake-manifest.json" name rev url have origin
+  PLAN_LINK=(); PLAN_NOTES=()
+  if [[ ! -f "$manifest" ]]; then
+    PLAN_NOTES+=("all packages: $proj has no lake-manifest.json, so their revisions cannot be checked (run 'lake update', or commit the manifest, then '$PROG use')")
+    return 0
+  fi
+  local -a cand=()
+  while IFS=$'\t' read -r name rev url; do
+    if [[ "$name" == packagesDir ]]; then
+      case "$rev" in
+        .lake/packages|./.lake/packages) ;;
+        *) PLAN_NOTES+=("all packages: the manifest's packagesDir is '$rev', not .lake/packages")
+           cand=(); break ;;
+      esac
+      continue
+    fi
+    [[ -d "$shared/$name" ]] || continue
+    have="$(head_rev "$shared/$name")" || have=""
+    origin="$(git config --file "$shared/$name/.git/config" --get remote.origin.url 2>/dev/null)" || origin=""
+    if [[ -z "$rev" || "$rev" != "$have" ]]; then
+      PLAN_NOTES+=("$name: the project pins ${rev:0:12}, the cache for $TCVER holds ${have:0:12}")
+    elif [[ -z "$url" || "$url" != "$origin" ]]; then
+      PLAN_NOTES+=("$name: the project fetches it from '$url', the cache for $TCVER from '$origin'")
+    else
+      cand+=("$name")
+    fi
+  done < <(manifest_git_revs "$manifest")
+  local changed=1 dep keep
+  local -a next
+  while [[ "$changed" -eq 1 ]]; do
+    changed=0; next=()
+    for name in ${cand[@]:+"${cand[@]}"}; do
+      keep=1
+      while IFS=$'\t' read -r dep _; do
+        [[ "$dep" != packagesDir && -d "$shared/$dep" ]] || continue
+        if ! index_of_key "$dep" ${cand[@]:+"${cand[@]}"} >/dev/null; then
+          keep=0
+          PLAN_NOTES+=("$name: depends on $dep, which is not shared")
+          break
+        fi
+      done < <(manifest_git_revs "$shared/$name/lake-manifest.json" 2>/dev/null || true)
+      if [[ "$keep" -eq 1 ]]; then next+=("$name"); else changed=1; fi
+    done
+    cand=(${next[@]:+"${next[@]}"})
+  done
+  PLAN_LINK=(${cand[@]:+"${cand[@]}"})
+}
+
+# Print what the overlay of the project at $1 was built from: the version's
+# packages dir and a hash of the project's lake-manifest.json. `refresh`
+# rebuilds the overlay when this differs from the stamp `use` wrote.
+overlay_fingerprint() { # arg: proj (after normalize_version)
+  local m="$1/lake-manifest.json" h="none"
+  if [[ -f "$m" ]]; then h="$(sha1 < "$m")"; h="${h%% *}"; fi
+  printf 'shared=%s\nmanifest=%s\n' "$(packages_for "$SLUG")" "$h"
+}
+OVERLAY_STAMP=".lake/lean-cache-overlay"
+
+# Print the hooks directory git runs for the repository at $1. Returns 1 when
+# $1 is not inside a git repository.
+hooks_dir() { # arg: dir
+  local h
+  h="$(git -C "$1" rev-parse --git-path hooks 2>/dev/null)" || return 1
+  [[ "$h" = /* ]] || h="$1/$h"
+  printf '%s' "$h"
 }
 
 # Stable identity for one Lake project across worktrees: hash the common git
@@ -763,28 +941,52 @@ require_owner() {
   fi
 }
 
-# Force cache contents to: owner-writable, group/other read+traverse only,
-# setgid on dirs so new files inherit the group. This is the deterministic pass
-# that replaces the per-session umask lottery.
-normalize_perms() {
-  local dir="$1"
+# Seal a published package tree: read-only for everyone, OWNER included, and
+# setgid on dirs. A consumer's Lake, `lake exe cache get` or `rm -rf` through an
+# overlay symlink then fails instead of rewriting the shared tree, also on a
+# single-user cache whose OWNER is the consumer. Each package repo's index is
+# refreshed after the mode change so Lake's `git diff` check stays cheap.
+seal_packages() { # arg: packages dir
+  local dir="$1" repo
   [[ -d "$dir" ]] || return 0
-  chmod -R u=rwX,go=rX "$dir"
+  chmod -R u=rX,go=rX "$dir"
   find "$dir" -type d -exec chmod g+s {} +
+  for repo in "$dir"/*/; do
+    [[ -d "$repo/.git" ]] || continue
+    chmod u+w "$repo/.git"
+    git -C "$repo" update-index -q --refresh >/dev/null 2>&1 || true
+    chmod a-w "$repo/.git"
+    [[ ! -e "$repo/.git/index" ]] || chmod a-w "$repo/.git/index"
+  done
+}
+
+# Give OWNER write access to a sealed tree again, so it can be removed.
+unseal_tree() { # arg: path
+  [[ -e "$1" ]] || return 0
+  chmod -R u+w "$1"
+}
+
+# Normalize one installed version: the version dir stays owner-writable so a
+# rebuild can swap trees inside it, and its packages tree is sealed.
+normalize_version_dir() { # arg: $LAKES/<slug>
+  chmod u=rwx,go=rx "$1"
+  chmod g+s "$1"
+  seal_packages "$1/packages"
 }
 
 # Tell each cached package repo to ignore file-mode (exec-bit) differences.
-# normalize_perms rewrites permissions for single-writer read-only sharing,
-# which flips the exec bit on tracked files; without this every `lake build`
-# warns that each dependency "has local changes". The bit is meaningless in a
-# read-only source cache, so untracking it keeps `git status` clean while still
-# surfacing any real content drift from the pinned revision.
+# Sealing rewrites permissions, which flips the exec bit on tracked files;
+# without this every `lake build` warns that each dependency "has local
+# changes". Works on sealed trees by reopening each .git dir briefly.
 ignore_filemode() { # arg: packages dir
-  local dir="$1" repo
+  local dir="$1" repo sealed
   [[ -d "$dir" ]] || return 0
   for repo in "$dir"/*/; do
-    [[ -e "$repo/.git" ]] || continue
+    [[ -d "$repo/.git" ]] || continue
+    sealed=0
+    [[ -w "$repo/.git" ]] || { sealed=1; chmod u+w "$repo/.git"; }
     git -C "$repo" config core.fileMode false
+    [[ "$sealed" -eq 0 ]] || chmod u-w "$repo/.git"
   done
 }
 
@@ -806,46 +1008,35 @@ register_safe_dirs() {
   while IFS= read -r line; do
     [[ "$line" == "$glob" ]] && return 0
   done <<<"$have"
-  git config --global --add safe.directory "$glob" 2>/dev/null || true
+  git config --global --add safe.directory "$glob" 2>/dev/null \
+    && log "added safe.directory '$glob' to your global git config, so git and Lake accept the $OWNER-owned cache repos"
+  return 0
 }
 
-# When the cache uses a shared ELAN_HOME (a fleet/standalone host) rather than
-# the caller's own ~/.elan, bare `lean`/`lake` and an editor's Lean server
-# resolve elan the usual way — via $HOME/.elan/bin on PATH, or by looking
-# straight at ~/.elan — and so miss the shared toolchain. Wire the usual
-# location to the shared one by making ~/.elan a symlink to $ELAN_HOME: no rc
-# edits, and it also catches tools that hardcode ~/.elan and ignore PATH. The
-# shared tree stays owner-only (2755), so this user runs its toolchains
-# read-only and cannot pollute it. A real (non-symlink) ~/.elan is never
-# clobbered — we warn and leave it, since replacing it needs the user's consent.
-# Skipped when the cache IS the caller's own elan (nothing to wire).
+# Point ~/.elan at the cache's toolchain store, so bare lean/lake and editors
+# resolve the shared toolchains. Acts only when the cache owns its elan (a
+# shared host). Creates a missing ~/.elan as a symlink, repoints a symlink that
+# dangles or targets another lean-cache root, and leaves anything else in
+# place with a note. Removing the symlink undoes it.
 wire_elan() {
+  [[ "$CACHE_OWNS_ELAN" -eq 1 ]] || return 0
   local home_elan="$HOME/.elan"
-  [[ "$ELAN_HOME" == "$home_elan" ]] && return 0
-  # Don't create a dangling link to an elan the owner has not bootstrapped yet.
   [[ -d "$ELAN_HOME" ]] || return 0
-
   local want; want="$(realpath "$ELAN_HOME" 2>/dev/null || echo "$ELAN_HOME")"
-
   if [[ -L "$home_elan" ]]; then
     local cur; cur="$(realpath "$home_elan" 2>/dev/null || true)"
-    [[ "$cur" == "$want" ]] && return 0          # already wired — stay quiet
-    ln -sfn "$ELAN_HOME" "$home_elan"
-    log "repointed $home_elan -> $ELAN_HOME (was ${cur:-broken link})"
+    [[ "$cur" == "$want" ]] && return 0
+    if [[ -z "$cur" || ! -e "$home_elan" || -d "${cur%/*}/lakes" ]]; then
+      ln -sfn "$ELAN_HOME" "$home_elan"
+      log "repointed $home_elan -> $ELAN_HOME (was ${cur:-a dangling link})"
+    else
+      log "left $home_elan -> $cur in place: it is not a lean-cache toolchain store; bare lean/lake keep using it"
+    fi
   elif [[ -e "$home_elan" ]]; then
-    # A real personal elan: its bin is on PATH the usual way, so it shadows the
-    # shared toolchain. Replacing it would discard the user's own install, so
-    # leave it and show how to hand elan over to the cache.
-    cat >&2 <<EOF
-==> A personal elan at $home_elan is shadowing the shared toolchain.
-    To let lean-cache own elan, move it aside and re-run:
-        mv $home_elan $home_elan.bak && $PROG use
-    That replaces $home_elan with a symlink to the shared $ELAN_HOME; your
-    toolchains live in the shared cache, so nothing is lost.
-EOF
+    log "left your own elan at $home_elan in place: bare lean/lake use its toolchains; lean-cache commands use $ELAN_HOME"
   else
-    ln -sfn "$ELAN_HOME" "$home_elan"
-    log "wired $home_elan -> $ELAN_HOME (shared toolchain now on the usual PATH)"
+    ln -s "$ELAN_HOME" "$home_elan"
+    log "linked $home_elan -> $ELAN_HOME so bare lean/lake find the shared toolchains (remove the link to undo)"
   fi
 }
 
@@ -881,8 +1072,8 @@ cmd_check_env() {
   elif [[ -e "$LAKES" ]]; then fail "cache $LAKES is not readable"
   else warn "no cache yet at $LAKES (install a version to create it)"; fi
 
-  if [[ -x "$ELAN_HOME/bin/lean" ]]; then pass "shared elan present ($ELAN_HOME)"
-  else fail "no elan at $ELAN_HOME — the cache owner must bootstrap it"; fi
+  if [[ -x "$ELAN_HOME/bin/elan" || -x "$ELAN_HOME/bin/lean" ]]; then pass "elan present ($ELAN_HOME)"
+  else fail "no elan at $ELAN_HOME"; fi
 
   # We prepend the shared elan for our own commands, but bare lean/lake and the
   # editor's Lean server inherit the caller's PATH, so check that. Compare by
@@ -893,7 +1084,9 @@ cmd_check_env() {
   local want_lean; want_lean="$(realpath "$ELAN_HOME/bin/lean" 2>/dev/null || echo "$ELAN_HOME/bin/lean")"
   local got_lean=""
   [[ -n "$first_lean" ]] && got_lean="$(realpath "$first_lean" 2>/dev/null || echo "$first_lean")"
-  if [[ -n "$got_lean" && "$got_lean" == "$want_lean" ]]; then pass "bare lean/lake resolve to the shared elan"
+  if [[ -n "$got_lean" && "$got_lean" == "$want_lean" ]]; then pass "bare lean/lake resolve to $ELAN_HOME"
+  elif [[ "$CACHE_OWNS_ELAN" -eq 0 ]]; then
+    warn "bare lean resolves to ${first_lean:-nothing}, not $ELAN_HOME/bin/lean"
   elif [[ -z "$first_lean" ]]; then
     warn "shared elan not on your PATH; run '$PROG use' to link ~/.elan to it, or add: export PATH=\"$ELAN_HOME/bin:\$PATH\""
   else
@@ -956,23 +1149,32 @@ cmd_verify() {
   # 2. Permissions: the single-writer invariant itself — nothing under the
   # cache may be group- or other-writable. Same -perm tests cmd_seed_build
   # uses to vouch for the (separate) build store.
+  local -a managed=("$LAKES")
+  [[ "$CACHE_OWNS_ELAN" -eq 0 ]] || managed+=("$ELAN_HOME")
   local wpath
-  wpath="$(find "$LAKES" "$ELAN_HOME" \( -perm -0020 -o -perm -0002 \) -print -quit 2>/dev/null || true)"
+  wpath="$(find "${managed[@]}" \( -perm -0020 -o -perm -0002 \) -print -quit 2>/dev/null || true)"
   if [[ -n "$wpath" ]]; then fail "group/other-writable path under the cache: $wpath (run '$PROG fix-perms' to re-normalize)"
-  else pass "no group/other-writable paths under \$LAKES or \$ELAN_HOME"; fi
+  else pass "no group/other-writable paths under ${managed[*]}"; fi
+
+  local s
+  for s in ${slugs[@]:+"${slugs[@]}"}; do
+    wpath="$(find "$LAKES/$s/packages" -perm -0200 -print -quit 2>/dev/null || true)"
+    [[ -z "$wpath" ]] \
+      || warn "$s: package tree is writable by its owner ($wpath)"
+  done
 
   # 3. Ownership: everything under the cache must be owned by $OWNER, or a
   # consumer's read depends on some other user's session/umask/lifetime —
   # the exact "permission lottery" the single-writer model exists to end.
   local opath
-  opath="$(find "$LAKES" "$ELAN_HOME" -not -user "$OWNER" -print -quit 2>/dev/null || true)"
+  opath="$(find "${managed[@]}" -not -user "$OWNER" -print -quit 2>/dev/null || true)"
   if [[ -n "$opath" ]]; then fail "path not owned by $OWNER: $opath"
   else pass "everything under the cache is owned by $OWNER"; fi
 
   # 4. fileMode untracked: install sets core.fileMode=false on every package
-  # repo (fix-filemode backfills older caches); without it, normalize_perms'
+  # repo (fix-filemode backfills older caches); without it, sealing's
   # exec-bit flip makes every consumer build spam "local changes" warnings.
-  local s repo bad
+  local repo bad
   for s in ${slugs[@]:+"${slugs[@]}"}; do
     bad=0
     for repo in "$LAKES/$s/packages"/*/; do
@@ -988,6 +1190,7 @@ cmd_verify() {
   # suffix is stripped before matching.
   local -a tc_slug_keys=() tc_slug_vals=()
   local line idx
+  if [[ "$CACHE_OWNS_ELAN" -eq 1 ]]; then
   while IFS= read -r line; do
     line="${line% (default)}"
     case "$line" in leanprover/lean4:v*) ;; *) continue ;; esac
@@ -1010,6 +1213,7 @@ cmd_verify() {
     index_of_key "$s" ${tc_slug_keys[@]:+"${tc_slug_keys[@]}"} >/dev/null \
       || warn "orphan cache dir $LAKES/$s: no matching elan toolchain (run '$PROG install <version>' to add it, or '$PROG uninstall <version>' to remove the orphaned cache)"
   done
+  fi
 
   # 6. Stale scratch: leftovers from an install interrupted mid-flight
   # (cmd_install's own .build.<slug>.* and .packages.incoming/old.* dirs). A
@@ -1069,7 +1273,7 @@ cmd_fix_filemode() {
   [[ "$found" -eq 1 ]] || log "(no versions installed)"
 }
 
-# Re-run normalize_perms over installed versions to repair permission drift —
+# Re-seal installed versions to repair permission drift —
 # the single-writer remedy verify's group/other-writable FAIL points at (a
 # stray group-writable file that crept into a version tree). Owner-only, like
 # fix-filemode, so it re-execs as OWNER on a multi-user host. Covers $LAKES
@@ -1086,7 +1290,7 @@ cmd_fix_perms() {
     local dir="$LAKES/$target"
     [[ -d "$dir" ]] || die "version $TCVER is not installed (no $dir)"
     log "normalizing permissions in $target"
-    normalize_perms "$dir"
+    normalize_version_dir "$dir"
     return 0
   fi
   [[ -d "$LAKES" ]] || { log "(no versions installed)"; return 0; }
@@ -1095,7 +1299,7 @@ cmd_fix_perms() {
     [[ -d "${d}packages" ]] || continue
     slug="${d%/}"; slug="${slug##*/}"; found=1
     log "normalizing permissions in $slug"
-    normalize_perms "${d%/}"
+    normalize_version_dir "${d%/}"
   done
   [[ "$found" -eq 1 ]] || log "(no versions installed)"
 }
@@ -1154,14 +1358,21 @@ cmd_install() {
   # every exit path, so a failure (any `die`) records ok=0 as well.
   INSTALL_SLUG="$SLUG"; INSTALL_FORCED="$force"; INSTALL_T0="$(date +%s)"
 
-  # Serialize installs and uninstalls of the same version.
   lock_version || return 1
+  if [[ -d "$pkgs" && "$force" -eq 0 ]]; then
+    log "$TCVER was installed by a concurrent install at $pkgs"
+    return 0
+  fi
 
   # Clear stale build dirs and half-published trees from a previously-interrupted
   # install of this version (safe under the lock — only this slug's scratch dirs
   # are touched; the live $pkgs is never matched by these globs).
   rm -rf "$LAKES"/.build."$SLUG".* 2>/dev/null || true
-  rm -rf "$dest"/.packages.incoming.* "$dest"/.packages.old.* 2>/dev/null || true
+  local scratch
+  for scratch in "$dest"/.packages.incoming.* "$dest"/.packages.old.*; do
+    [[ -e "$scratch" ]] || continue
+    unseal_tree "$scratch"; rm -rf "$scratch"
+  done
 
   # The install-time replay build (lake build Mathlib widgetJsAll) is a cold
   # from-scratch build — as thrash-prone as any `lean-cache build`, and reached
@@ -1251,8 +1462,8 @@ EOF
   local incoming="$dest/.packages.incoming.$$"
   rm -rf "$incoming"
   mv "$build/.lake/packages" "$incoming"
-  normalize_perms "$incoming"
   ignore_filemode "$incoming"
+  seal_packages "$incoming"
   # A --force rebuild finds $pkgs already populated; swap the new tree in and
   # drop the old one. `mv --exchange` swaps the two trees in a single atomic
   # renameat2, so a concurrent reader never sees $pkgs missing (nor a dangling
@@ -1263,20 +1474,20 @@ EOF
       # -T so $pkgs (an existing dir) is the swap target itself, not a directory
       # to move $incoming into. After: $pkgs = new tree, $incoming = old tree.
       mv -T --exchange "$incoming" "$pkgs"
-      rm -rf "$incoming"
+      unseal_tree "$incoming"; rm -rf "$incoming"
     else
       local old="$dest/.packages.old.$$"
       rm -rf "$old"
       mv "$pkgs" "$old"
       mv "$incoming" "$pkgs"
-      rm -rf "$old"
+      unseal_tree "$old"; rm -rf "$old"
     fi
   else
     mv "$incoming" "$pkgs"          # atomic swap into place
   fi
 
   rm -rf "$build"
-  normalize_perms "$dest"
+  chmod u=rwx,go=rx "$dest"; chmod g+s "$dest"
   log "installed $TCVER -> $pkgs"
   # Leave the EXIT trap set: it fires at process exit with rc=0 and logs the
   # install event (ok=1). $build is already gone, so its rm -rf is a harmless
@@ -1297,6 +1508,7 @@ cmd_uninstall() {
     [[ "$dest_owner" == "$OWNER" ]] \
       || die "$dest is owned by $dest_owner, not $OWNER — refusing to remove"
     log "removing $dest"
+    unseal_tree "$dest"
     rm -rf "$dest"
     removed=1
   else
@@ -1308,7 +1520,9 @@ cmd_uninstall() {
   # stripped-suffix lookup would hide which case we're in, and uninstalling the
   # default toolchain breaks elan for every other toolchain too.
   local tc_list; tc_list="$(elan toolchain list 2>/dev/null || true)"
-  if [[ $'\n'"$tc_list"$'\n' == *$'\n'"$TOOLCHAIN (default)"$'\n'* ]]; then
+  if [[ "$CACHE_OWNS_ELAN" -eq 0 ]]; then
+    log "leaving toolchain $TOOLCHAIN in your own elan ($ELAN_HOME); remove it with 'elan toolchain uninstall $TOOLCHAIN' if no other project needs it"
+  elif [[ $'\n'"$tc_list"$'\n' == *$'\n'"$TOOLCHAIN (default)"$'\n'* ]]; then
     log "toolchain $TOOLCHAIN is elan's default — skipping removal (uninstalling it would break elan); switch it first with '$PROG set-default-toolchain <other>' if you really want it gone"
   elif [[ $'\n'"$tc_list"$'\n' == *$'\n'"$TOOLCHAIN"$'\n'* ]]; then
     log "removing toolchain $TOOLCHAIN"
@@ -1494,25 +1708,32 @@ cmd_use() {
   fi
   mkdir -p "$pkgdir"
 
-  # Drop stale symlinks pointing into any shared cache, so a version switch
-  # repoints cleanly and dropped packages disappear. The project's own real
-  # package dirs are left untouched.
-  local ent
+  plan_overlay "$proj" "$shared"
+  local ent name target linked=0 note
   for ent in "$pkgdir"/* "$pkgdir"/.[!.]*; do
-    [[ -L "$ent" && "$(readlink "$ent")" == "$LAKES/"* ]] && rm -f "$ent"
+    [[ -L "$ent" ]] || continue
+    target="$(readlink "$ent")"
+    [[ "$target" == "$LAKES/"* ]] || continue
+    name="${ent##*/}"
+    [[ "$target" == "$shared/$name" ]] \
+      && index_of_key "$name" ${PLAN_LINK[@]:+"${PLAN_LINK[@]}"} >/dev/null \
+      && continue
+    rm -f "$ent"
   done
-
-  # Link each shared package in, unless the project already provides its own
-  # real directory of that name (an intentional override or extra).
-  local pkg name linked=0
-  for pkg in "$shared"/*/; do
-    name="${pkg%/}"; name="${name##*/}"
-    [[ -e "$pkgdir/$name" && ! -L "$pkgdir/$name" ]] && continue
-    ln -sfn "${pkg%/}" "$pkgdir/$name"
+  for name in ${PLAN_LINK[@]:+"${PLAN_LINK[@]}"}; do
+    if [[ -e "$pkgdir/$name" && ! -L "$pkgdir/$name" ]]; then
+      PLAN_NOTES+=("$name: the project has its own copy at $pkgdir/$name (remove it to share the cached one)")
+      continue
+    fi
+    ln -sfn "$shared/$name" "$pkgdir/$name"
     linked=$((linked + 1))
   done
+  overlay_fingerprint "$proj" > "$proj/$OVERLAY_STAMP"
 
-  log "overlaid $linked shared package(s) into $pkgdir (-> $shared)"
+  log "shared $linked package(s) from $shared into $pkgdir"
+  for note in ${PLAN_NOTES[@]:+"${PLAN_NOTES[@]}"}; do
+    log "  not shared, so Lake fetches its own copy: $note"
+  done
   # Trust the OWNER-owned cache repos so the calling user's git (and Lake) can
   # read them without a "dubious ownership" abort that triggers a re-clone.
   register_safe_dirs
@@ -1535,21 +1756,85 @@ cmd_use() {
     local prune_stamp="$BUILDS/.last-prune" prune_stamp_age
     prune_stamp_age="$(file_mtime "$prune_stamp" 2>/dev/null || echo 0)"
     if [[ $(( $(date +%s) - prune_stamp_age )) -ge 86400 ]]; then
-      cmd_prune_builds || true
+      ( LEAN_CACHE_LOCK_WAIT=0; cmd_prune_builds ) || true
       touch "$prune_stamp" 2>/dev/null || true
     fi
   fi
 }
 
-# Print the cache slug embedded in the live overlay's mathlib symlink, or
-# nothing if the overlay is absent, legacy (a whole-dir symlink), or otherwise
-# not pointing into the shared cache. This is the cheap staleness signal the
-# hooks rely on: it reads one symlink target and never fetches or guesses.
-live_overlay_slug() {
-  local link; link="$(readlink "$1/mathlib" 2>/dev/null || true)"
-  [[ "$link" == "$LAKES/"* ]] || return 0
-  link="${link#"$LAKES"/}"
-  printf '%s' "${link%%/*}"
+# Undo `use` for the project at $1 (default cwd), or for each Lake project
+# beneath it: remove its overlay links into the shared cache and its overlay
+# stamp, and remove lean-cache's hooks from the repository (foreign hooks stay).
+# .lake/build is left alone. Lake clones its own copies of the unlinked
+# packages on the next build.
+cmd_unuse() {
+  [[ $# -le 1 ]] || usage
+  export LEAN_CACHE_NO_HOOK=1
+  local proj="${1:-.}"
+  proj="$(cd "$proj" 2>/dev/null && pwd)" || die "no such directory: ${1:-.}"
+  remove_hooks "$proj"
+  if ! is_lake_project "$proj"; then
+    local sub_rc=0
+    run_on_subprojects "$proj" cmd_unuse || sub_rc=$?
+    [[ "$sub_rc" -eq 2 ]] || return "$sub_rc"
+  fi
+  local pkgdir="$proj/.lake/packages" ent n=0
+  [[ -d "$pkgdir" ]] || return 0
+  for ent in "$pkgdir"/* "$pkgdir"/.[!.]*; do
+    [[ -L "$ent" && "$(readlink "$ent")" == "$LAKES/"* ]] || continue
+    rm -f "$ent"; n=$((n + 1))
+  done
+  rm -f "$proj/$OVERLAY_STAMP"
+  log "removed $n shared package link(s) from $pkgdir"
+}
+
+# Read-only report for the project at $1 (default cwd): which cached packages
+# it shares or would share, why any are not shared, whether its overlay is
+# current, whether lean-cache hooks are installed, and whether a warm build is
+# stored for HEAD. Exits 0.
+cmd_status() {
+  [[ $# -le 1 ]] || usage
+  local proj="${1:-.}"
+  proj="$(cd "$proj" 2>/dev/null && pwd)" || die "no such directory: ${1:-.}"
+  echo "cache root  $ROOT ($([[ "$ME" == "$OWNER" ]] && echo "owned by you" || echo "owned by $OWNER"))"
+  echo "toolchains  $ELAN_HOME"
+  if [[ ! -f "$proj/lean-toolchain" ]]; then
+    echo "project     $proj has no lean-toolchain"
+    return 0
+  fi
+  normalize_version "$(<"$proj/lean-toolchain")"
+  local shared; shared="$(packages_for "$SLUG")"
+  echo "project     $proj ($TCVER)"
+  if [[ ! -d "$shared" ]]; then
+    echo "cache       $TCVER not installed; '$PROG use' installs it"
+    return 0
+  fi
+  plan_overlay "$proj" "$shared"
+  local name state note
+  for name in ${PLAN_LINK[@]:+"${PLAN_LINK[@]}"}; do
+    state="shareable, not linked; run '$PROG use'"
+    if [[ -L "$proj/.lake/packages/$name" && "$(readlink "$proj/.lake/packages/$name")" == "$shared/$name" ]]; then
+      state="shared"
+    elif [[ -e "$proj/.lake/packages/$name" ]]; then
+      state="project-local copy; remove it and run '$PROG use' to share"
+    fi
+    printf '  %-18s %s\n' "$name" "$state"
+  done
+  for note in ${PLAN_NOTES[@]:+"${PLAN_NOTES[@]}"}; do
+    echo "  not shared: $note"
+  done
+  local stamp=""
+  [[ -f "$proj/$OVERLAY_STAMP" ]] && stamp="$(<"$proj/$OVERLAY_STAMP")"
+  if [[ -z "$stamp" ]]; then echo "overlay     none; run '$PROG use'"
+  elif [[ "$stamp" == "$(overlay_fingerprint "$proj")" ]]; then echo "overlay     current"
+  else echo "overlay     stale; '$PROG refresh' or the next checkout rebuilds it"; fi
+  local hooks
+  if hooks="$(hooks_dir "$proj")"; then
+    if grep -qF "$HOOK_SENTINEL" "$hooks/post-checkout" 2>/dev/null; then echo "git hooks   installed in $hooks"
+    else echo "git hooks   not installed"; fi
+  fi
+  if stored_warm_build_matches "$proj"; then echo "warm build  stored for HEAD"
+  else echo "warm build  none stored for HEAD"; fi
 }
 
 # True when the project's overlay carries a shared-cache symlink that no longer
@@ -1557,9 +1842,7 @@ live_overlay_slug() {
 # worktree that still points at it. Only fires when .lake/packages already
 # holds an overlay (so a project that has never been `use`d, or one with no
 # shared-cache dependency at all, is left alone rather than forced into one).
-# This is the cheap presence check `build` runs before every build; it must
-# never be fooled by live_overlay_slug's read-the-symlink-text check, which
-# can't see a dangling target.
+# This is the cheap presence check `build` runs before every build.
 overlay_broken() { # arg: proj
   local pkgdir="$1/.lake/packages" ent
   [[ -d "$pkgdir" ]] || return 1
@@ -1572,10 +1855,10 @@ overlay_broken() { # arg: proj
   return 1
 }
 
-# Re-overlay the project only when its live overlay is stale — i.e. points at a
-# different toolchain than the one its lean-toolchain now pins (or has no overlay
-# yet). On a match this is a one-symlink-read no-op, which is what makes it safe
-# to call from a high-frequency hook. A non-Lean project is silently skipped —
+# Re-overlay the project only when its overlay is stale: its toolchain or its
+# lake-manifest.json changed since `use` wrote the overlay stamp (or it has no
+# overlay yet). On a match this reads one file and hashes the manifest, which
+# keeps it cheap enough for a high-frequency hook. A non-Lean project is silently skipped —
 # unless it's a directory (a monorepo root, say) with Lake projects beneath it,
 # each of which is refreshed in turn.
 cmd_refresh() {
@@ -1599,10 +1882,9 @@ cmd_refresh() {
   # isn't installed is a no-op, not a trigger for a multi-minute build inside a
   # git hook. Direct `use` (not refresh) is what auto-installs.
   [[ -d "$(packages_for "$SLUG")" ]] || return 0
-  if [[ "$(live_overlay_slug "$proj/.lake/packages")" == "$SLUG" ]]; then
-    # Overlay is already current, so no re-overlay is needed — but a checkout can
-    # land HEAD on a published commit without changing the overlay slug, so still
-    # try to seed a warm build for the new HEAD.
+  local stamp=""
+  [[ -f "$proj/$OVERLAY_STAMP" ]] && stamp="$(<"$proj/$OVERLAY_STAMP")"
+  if [[ "$stamp" == "$(overlay_fingerprint "$proj")" ]]; then
     cmd_seed_build "$proj" || true
     return 0
   fi
@@ -1640,7 +1922,7 @@ cmd_seed_build() (
   build_store_for "$proj" "$commit" "$SLUG" || return 0
   local store="$_BSF"
   [[ -d "$BUILDS" ]] || { log_event seed hit=0 repo="$_RI" commit="${commit:0:12}" slug="$SLUG"; return 0; }
-  lock_build_store || return 1
+  lock_build_store shared || return 1
   recover_build_store "$store" || return 1
   if [[ ! -d "$store/lib" ]]; then            # no warm build stored for this exact (commit, slug)
     log_event seed hit=0 repo="$_RI" commit="${commit:0:12}" slug="$SLUG"
@@ -1743,22 +2025,10 @@ cmd_publish_build() (
 
   build_store_for "$proj" "$commit" "$SLUG"
   local store="$_BSF" rid="$_RI"
-  lock_build_store || return 1
-  recover_build_store "$store" || return 1
-
-  # Never turn a stored green attestation into a non-green one: an interrupted or
-  # failed rebuild at a commit already known green must not stale the entry.
-  # Leave the stored green build in place, and never fail the caller.
-  if [[ "$green" -eq 0 ]] && build_is_green "$store"; then
-    log_event publish repo="$rid" commit="${commit:0:12}" slug="$SLUG" green="$green" secs=$(( $(date +%s) - pub_t0 ))
-    log "keeping stored green build for $TCVER @ ${commit:0:12}; not overwriting with a non-green build"
-    return 0
-  fi
-
-  mkdir -p "${store%/*}" || return 1
-  local incoming="${store}.incoming.$$"
+  mkdir -p "$BUILDS" || return 1
+  local incoming
+  incoming="$(mktemp -d "$BUILDS/.incoming.XXXXXX")" || return 1
   trap 'rm -rf "$incoming"; release_mutex' EXIT
-  rm -rf "$incoming" && mkdir -p "$incoming" || return 1
   cp -a "$proj/.lake/build/lib" "$incoming/lib" || return 1
   if [[ -d "$proj/.lake/build/ir" ]]; then
     cp -a "$proj/.lake/build/ir" "$incoming/ir" || return 1
@@ -1773,7 +2043,20 @@ cmd_publish_build() (
     > "$incoming/.seed-manifest" || return 1
   normalize_build_store "$incoming" || return 1
   [[ "$(git -C "$proj" rev-parse HEAD)" == "$commit" ]] && tree_clean_for_build "$proj" \
-    || { rm -rf "$incoming"; die "project changed during snapshot; refusing to publish"; }
+    || die "project changed during snapshot; refusing to publish"
+
+  lock_build_store exclusive || return 1
+  recover_build_store "$store" || return 1
+
+  # Never turn a stored green attestation into a non-green one: an interrupted or
+  # failed rebuild at a commit already known green must not stale the entry.
+  # Leave the stored green build in place, and never fail the caller.
+  if [[ "$green" -eq 0 ]] && build_is_green "$store"; then
+    log_event publish repo="$rid" commit="${commit:0:12}" slug="$SLUG" green="$green" secs=$(( $(date +%s) - pub_t0 ))
+    log "keeping stored green build for $TCVER @ ${commit:0:12}; not overwriting with a non-green build"
+    return 0
+  fi
+  mkdir -p "${store%/*}" || return 1
 
   # Preserve the previous entry until replacement succeeds. All readers and
   # pruning hold the same mutex, so none can observe the rename interval.
@@ -1894,7 +2177,9 @@ cmd_prune_builds() (
   done
   [[ "$keep_days" =~ ^[0-9]+$ ]] || die "--keep-days must be a non-negative integer"
   [[ -d "$BUILDS" ]] || return 0
-  lock_build_store || return 1
+  lock_build_store exclusive || return 1
+  find "$BUILDS" -mindepth 1 -maxdepth 1 -name '.incoming.*' -mmin +1440 \
+    -exec rm -rf {} + 2>/dev/null || true
   local repo
   for repo in "$BUILDS"/*/; do
     [[ -d "$repo" ]] || continue
@@ -1946,13 +2231,24 @@ _PRE_PUSH_RETIRED=0
 retire_pre_push_hook() { # arg: proj
   [[ "$_PRE_PUSH_RETIRED" -eq 1 ]] && return 0
   _PRE_PUSH_RETIRED=1
-  local gitdir
-  gitdir="$(git -C "$1" rev-parse --git-common-dir 2>/dev/null)" || return 0
-  [[ "$gitdir" = /* ]] || gitdir="$1/$gitdir"
-  remove_one_hook "$gitdir/hooks/pre-push"
+  local hooks
+  hooks="$(hooks_dir "$1")" || return 0
+  remove_one_hook "$hooks/pre-push"
 }
 
-# Install the project hooks into the (worktree-shared) hooks directory:
+# Remove every hook lean-cache wrote into the repository at $1, leaving
+# foreign hooks in place.
+remove_hooks() { # arg: dir in the repo
+  local hooks h
+  hooks="$(hooks_dir "$1")" || return 0
+  for h in post-checkout reference-transaction post-commit pre-push; do
+    remove_one_hook "$hooks/$h"
+  done
+}
+
+# Install the project hooks into the repository's hooks directory, shared by
+# its worktrees. With core.hooksPath set, install none: that directory belongs
+# to whatever manages it. The hooks:
 #   post-checkout         — branch/commit checkout, switch, worktree-add
 #                           (skips a file checkout, which leaves HEAD put)
 #   reference-transaction — the only stock hook that also fires on
@@ -1969,13 +2265,17 @@ retire_pre_push_hook() { # arg: proj
 # root that pins no toolchain of its own (a repo of several Lake projects with
 # none at the root). post-commit is a no-op on a commit that touches no *.lean.
 install_hooks() {
-  local proj="$1" gitdir
-  gitdir="$(git -C "$proj" rev-parse --git-common-dir 2>/dev/null)" || return 0
-  [[ "$gitdir" = /* ]] || gitdir="$proj/$gitdir"
-  mkdir -p "$gitdir/hooks"
+  local proj="$1" hooks custom
+  hooks="$(hooks_dir "$proj")" || return 0
+  custom="$(git -C "$proj" config --get core.hooksPath 2>/dev/null || true)"
+  if [[ -n "$custom" ]]; then
+    log "core.hooksPath is $custom, so lean-cache installs no git hooks; run '$PROG refresh' after a checkout that changes lean-toolchain or lake-manifest.json"
+    return 0
+  fi
+  mkdir -p "$hooks"
   local _HOOKS_WRITTEN=()
 
-  install_one_hook "$gitdir/hooks/post-checkout" "#!/usr/bin/env bash
+  install_one_hook "$hooks/post-checkout" "#!/usr/bin/env bash
 # $HOOK_SENTINEL: re-establish the .lake/packages overlay after checkout.
 # git passes a branch-checkout flag as \$3 (1 = branch/commit checkout, worktree
 # add, clone; 0 = file checkout like \`git checkout -- <path>\`). A file checkout
@@ -1986,7 +2286,7 @@ install_hooks() {
 root=\"\$(git rev-parse --show-toplevel 2>/dev/null)\" || exit 0
 \"\${LEAN_CACHE_BIN:-$HOOK_BIN}\" refresh \"\$root\" >/dev/null 2>&1 || true"
 
-  install_one_hook "$gitdir/hooks/reference-transaction" "#!/usr/bin/env bash
+  install_one_hook "$hooks/reference-transaction" "#!/usr/bin/env bash
 # $HOOK_SENTINEL: re-establish the .lake/packages overlay when HEAD or a local
 # branch moves — covers \`git reset --hard\` and \`git cherry-pick\`, which
 # post-checkout misses. Drains stdin and acts only on the committed phase for a
@@ -2001,9 +2301,9 @@ done
 root=\"\$(git rev-parse --show-toplevel 2>/dev/null)\" || exit 0
 \"\${LEAN_CACHE_BIN:-$HOOK_BIN}\" refresh \"\$root\" >/dev/null 2>&1 || true"
 
-  remove_one_hook "$gitdir/hooks/pre-push"
+  remove_one_hook "$hooks/pre-push"
 
-  install_one_hook "$gitdir/hooks/post-commit" "#!/usr/bin/env bash
+  install_one_hook "$hooks/post-commit" "#!/usr/bin/env bash
 # $HOOK_SENTINEL: after a commit touching *.lean, remind that its warm build can
 # be published for reuse. The hint logic lives in \`lean-cache commit-hint\` (as
 # the other hooks delegate to the CLI) so a fix reaches every worktree without
@@ -2081,8 +2381,8 @@ cmd_commit_hint() {
 
 cmd_config() {
   [[ $# -eq 0 ]] || usage
-  printf 'owner:  %s\ngroup:  %s\nroot:   %s\nbin:    %s\nbuilds: %s\n' \
-    "$OWNER" "$GROUP" "$ROOT" "$BIN" "$BUILDS"
+  printf 'owner:  %s\ngroup:  %s\nroot:   %s\nbin:    %s\nbuilds: %s\nelan:   %s\n' \
+    "$OWNER" "$GROUP" "$ROOT" "$BIN" "$BUILDS" "$ELAN_HOME"
 }
 
 # Summarize the event log: read every readable events.*.log, keep events within
@@ -2210,6 +2510,8 @@ case "$cmd" in
   link)      cmd_link      "$@" ;;
   use)          cmd_use           "$@" && wire_elan ;;
   refresh)      cmd_refresh       "$@" ;;
+  unuse)        cmd_unuse         "$@" ;;
+  status)       cmd_status        "$@" ;;
   seed-build)   cmd_seed_build    "$@" ;;
   clean)        cmd_clean         "$@" ;;
   publish-build) cmd_publish_build "$@" ;;

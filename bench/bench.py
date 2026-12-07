@@ -236,6 +236,7 @@ class Run:
             "MATHLIB_CACHE_DIR": str(state / "xdg-cache/mathlib"),
             "TMPDIR": str(state / "tmp"),
             "ELAN_HOME": str(self.elan),
+            "LEAN_CACHE_ELAN_DIR": str(self.elan),
             "LAKE_CACHE_DIR": str(state / "lake-cache"),
             "LEAN_CACHE_CONF": str(state / "no-config"),
             "LEAN_CACHE_ROOT": str(state / "lean-cache-root"),
@@ -307,7 +308,7 @@ class Run:
                 (self.tools / "lean-cache").read_bytes()).hexdigest(),
         }
         shutil.rmtree(self.template / ".lake")
-        shutil.rmtree(state)
+        remove_tree(state)
         return versions
 
     def unsupported(self, method):
@@ -401,7 +402,13 @@ class Run:
                  "builds": builds} | group)
             save()
         if not self.args.keep:
-            shutil.rmtree(state)
+            remove_tree(state)
+
+
+def remove_tree(path):
+    """Remove a run tree, including package trees lean-cache sealed read-only."""
+    subprocess.run(["chmod", "-R", "u+w", str(path)], check=True)
+    shutil.rmtree(path)
 
 
 def write_project(root, tag):

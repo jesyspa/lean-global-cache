@@ -2,9 +2,9 @@
 
 ## Problem
 
-`/opt/bots/lean` holds the shared Lean toolchains (`elan/`) and a per-version
-mathlib package cache (`lakes/<slug>/packages/`). A group-writable cache that
-every bot writes into directly has two failure modes:
+`ROOT` holds a per-version mathlib package cache (`lakes/<slug>/packages/`)
+and, on a shared host, the Lean toolchains (`elan/`). A group-writable cache
+that every agent writes into directly has two failure modes:
 
 1. **Clobbering.** A bot running `lake update`, `git checkout`, or `lake exe
    cache get` inside the *shared* package checkouts mutates them for everyone:
@@ -40,9 +40,17 @@ only read. This is enforced two ways:
 - One-time root migration (`admin/migrate-ownership.sh`) takes ownership,
   strips the per-file ACLs, and removes group/other write.
 - All mutation flows through the `lean-cache` CLI, which forces `umask 022` and
-  runs a deterministic permission-normalization pass (`u=rwX,go=rX`, setgid on
-  dirs) on everything it writes, so readability does not depend on the caller's
-  environment.
+  seals every package tree it publishes: `u=rX,go=rX` on every file and
+  directory, setgid on directories. The version directory above it stays
+  owner-writable so `install --force` and `uninstall` can replace it. Sealing
+  makes readability independent of the caller's umask. It also makes the
+  shared tree read-only to its owner, so an owner's own project build cannot
+  rewrite it through an overlay link either.
+
+Sealing guards against accidents only. Any process running as `OWNER` can
+`chmod` the tree back, and root ignores modes. Consumers running as other
+users cannot write to it. Agents that share a Unix user are not isolated from
+each other: each can modify the others' worktrees and build store.
 
 ### Security boundary on shared hosts
 
@@ -118,25 +126,32 @@ A consuming project overlays its `.lake/packages` onto the shared
 prebuilt oleans from the shared tree but writes the project's *own* build
 artifacts into the project-local `.lake/build`. Nothing in a normal consumer
 build needs to write into the shared `packages/`. The operations that would
-write there — `lake update`, `cache get`, dependency rebuilds — are exactly the
-clobbering this model removes; they happen once, at install time, performed by
-the owner.
+write there — `lake update`, `cache get!`, dependency rebuilds — happen once,
+at install time, performed by the owner.
 
-A direct consequence worth stating: a project pinned to a mathlib
-rev/toolchain that is **not installed** cannot silently rebuild into the shared
-tree. It fails loudly instead, which makes version discipline mandatory rather
-than best-effort — the intended outcome.
+Lake does write into a linked package when the project's manifest disagrees
+with it. `PackageEntry.materialize` compares the package's git HEAD with the
+manifest revision; on a mismatch it runs `git fetch` and `git checkout` in the
+package directory, and when the manifest URL differs it deletes the directory's
+contents first. Through an overlay link those writes would land in the shared
+tree. `use` therefore links only packages the manifest pins at the cached
+revision (see "Consumer overlay"), and sealing turns any remaining attempt into
+a permission error. `lake exe cache get` in an overlaid project finds the
+shared oleans present and writes nothing to the shared tree.
 
 ## `install` internals
 
 `lean-cache install <version>`:
 
-1. Re-exec as `hostbot` if needed; `umask 022`; take a per-version `flock` and a
+1. Re-exec as `OWNER` if needed; `umask 022`; take the per-version lock and a
    host build slot (`acquire_build_slot`), so the replay build in step 7
    serializes with policied cold builds instead of thrashing alongside them. A
    nested install riding a parent's slot (`LEAN_CACHE_BUILD_SLOT_HELD`) skips
    re-acquiring, so a `use`-triggered auto-install inside a slotted build never
-   deadlocks; the slot degrades to unserialized rather than blocking.
+   deadlocks; the slot degrades to unserialized rather than blocking. A
+   concurrent install of the same version waits for the lock
+   (`LEAN_CACHE_LOCK_WAIT`, default 3600 seconds), then finds the version
+   installed and returns.
 2. `elan toolchain install leanprover/lean4:<version>` into `ELAN_HOME`.
 3. Build in a temp project **on the same filesystem** as the destination (so
    the final move is atomic): a `lean-toolchain` pinned to the version and a
@@ -147,8 +162,9 @@ than best-effort — the intended outcome.
 5. `lake exe cache get` — downloads mathlib's prebuilt oleans (covers the whole
    dependency closure).
 6. Integrity check: abort unless mathlib oleans are actually present.
-7. Atomically move `.lake/packages` into `lakes/<slug>/packages`, then normalize
-   permissions. A `--force` rebuild finds the destination already populated and
+7. Set `core.fileMode=false` in each package repository and seal the tree
+   (sealing refreshes each repository's index so git sees no mode changes),
+   then atomically move it into `lakes/<slug>/packages`. A `--force` rebuild finds the destination already populated and
    swaps the new tree in with `mv --exchange` (renameat2 `RENAME_EXCHANGE`,
    coreutils ≥9.5) — a single atomic swap, so a concurrent consumer never sees
    the destination missing or a dangling overlay through it — falling back to a
@@ -161,11 +177,14 @@ Idempotent: a version that already exists is a no-op.
 
 `lean-cache uninstall <version>`:
 
-1. Re-exec as `hostbot` if needed and acquire the same version mutex as install.
+1. Re-exec as `OWNER` if needed and acquire the same version mutex as install.
 2. Remove `lakes/<slug>/packages` if present (refusing if it's not
    owner-owned, same as `install`).
-3. Remove the elan toolchain if present — unless it's elan's *default*
-   toolchain, in which case it's left alone (with a note): removing the
+3. When the cache owns its elan (`ELAN_HOME` is `ROOT/elan`), remove the elan
+   toolchain if present. A cache using the caller's own elan leaves the
+   toolchain there, since other projects may use it, and prints the
+   `elan toolchain uninstall` command. The default toolchain is also left
+   alone in which case it's left alone (with a note): removing the
    default breaks `elan` for every other toolchain too. A project pinning the
    removed toolchain via `lean-toolchain` prints a warning, since `lean-cache`
    has no way to enumerate which projects pin it.
@@ -191,11 +210,38 @@ shared cache precisely to avoid cross-project conflicts.
 
 - A legacy whole-directory symlink (or `--clean`) is replaced with a fresh
   overlay.
-- Symlinks pointing into *any* shared cache are dropped and recreated from the
-  current version's tree, so a toolchain bump repoints cleanly and removed
-  packages disappear.
+- Symlinks into any shared cache that the current plan does not include are
+  removed, so a toolchain bump repoints cleanly and removed packages
+  disappear.
 - A package name the project provides as its own *real* directory is treated as
   an intentional override/extra and left untouched.
+
+### Which packages are linked
+
+`plan_overlay` reads the project's `lake-manifest.json` and links a cached
+package only when:
+
+- the manifest has a git entry with that name whose `rev` equals the cached
+  checkout's HEAD and whose `url` equals the cached checkout's `origin` URL;
+- every cached package it depends on (from that package's own
+  `lake-manifest.json`) is linked too; a package whose cached dependency is
+  not shared was built against a different dependency and is dropped, and the
+  check repeats until nothing changes;
+- the manifest's `packagesDir` is `.lake/packages`.
+
+A project without a manifest links nothing. `use` prints each excluded package
+with the reason, and `status` repeats it. Lake then clones the excluded
+packages into the project's real `.lake/packages`, as it would without
+lean-cache. The cache holds mathlib at the release tag matching the
+toolchain, so a project on another mathlib commit links nothing.
+
+After linking, `use` writes `.lake/lean-cache-overlay`, which records the
+shared directory and a hash of the manifest. `refresh` compares it with the
+current state to decide whether to re-plan.
+
+`unuse` removes the links into the cache, the stamp and lean-cache's git
+hooks, and leaves `.lake/build` and project-local packages alone. The project
+then behaves like a stock Lake project.
 
 ### Repos with several Lake projects
 
@@ -240,6 +286,13 @@ check short-circuits before any discovery runs.
 
 ### Wiring elan to the shared toolchain
 
+Which elan the cache uses depends on configuration. `ELAN_DIR`
+(`LEAN_CACHE_ELAN_DIR`) names it explicitly. Otherwise a configured `ROOT`
+(environment or config file) keeps toolchains in `ROOT/elan`, and the default
+personal cache uses the caller's `ELAN_HOME` or `~/.elan`, so a machine with
+Lean installed gains no second toolchain store. `use` wires `~/.elan` only
+when the cache owns its elan (`ELAN_HOME` is `ROOT/elan`).
+
 `lean-cache` runs its own `lean`/`lake` against the shared `ELAN_HOME`
 (`ROOT/elan`), but bare `lean`/`lake` and the editor's Lean server resolve elan
 the usual way — via `$HOME/.elan/bin` on `PATH`, or by looking straight at
@@ -251,31 +304,20 @@ toolchains read-only and cannot pollute it — the same read-only-is-enough
 argument as the package overlay. In steady state (toolchain already cached and
 pinned via `lean-toolchain`) elan never needs to write, so the read-only home is
 transparent; an uncached toolchain or `self update` fails loudly, which is the
-owner's job to resolve. Linking is idempotent and repoints a wrong/broken link,
-but a **real** (non-symlink) `~/.elan` is never clobbered — `use` warns and
-leaves it, since replacing a user's own install needs their consent. `check-env`
-compares by `realpath`, so a symlinked `~/.elan` reads as correctly wired and a
-genuine shadow is flagged. A single-user cache the caller owns (`ELAN_HOME ==
-~/.elan`) needs no wiring and is skipped.
+owner's job to resolve.
 
-`wire_elan`'s repoint is unconditional on whatever `ROOT` currently resolves
-to for the invoking process — that is deliberate: it is what lets `~/.elan`
-follow a reconfigured `ROOT` (a host migration, a multi-user config change)
-without the caller having to notice and fix it by hand, and `ROOT` itself is
-already meant to be overridable per-invocation via `LEAN_CACHE_ROOT` (env var
-is the *highest*-precedence config source — see Configuration).
+`wire_elan` creates a missing `~/.elan` link. It repoints an existing link
+only when the link dangles or points at the `elan` directory of another
+lean-cache root (a directory with a `lakes/` sibling), which is how `~/.elan`
+follows a moved `ROOT`. It leaves a link to anything else, and a real
+`~/.elan` directory, in place with a note: replacing a user's own install
+needs their consent. `check-env` compares by `realpath`, so a symlinked
+`~/.elan` reads as correctly wired and a genuine shadow is flagged.
 
-`wire_elan` cannot distinguish a throwaway `ROOT` from a legitimate
-reconfiguration: from its perspective the environment *is* the configuration
-surface, same as every other `LEAN_CACHE_*` override the CLI honors. Making it
-second-guess `ROOT` would either break the reconfiguration case it exists for,
-or require guessing at what a "real" cache directory looks like, which is
-exactly the kind of heuristic that fails silently on the next unanticipated
-layout. Isolation is therefore the caller's job: anything that points
-`LEAN_CACHE_ROOT` at a temporary tree must isolate `HOME` as well, or
-`wire_elan` repoints the real user's `~/.elan` at a directory about to be
-deleted, leaving every bare `lean`/`lake` broken. `test.sh` exports a throwaway
-`HOME` before the first `use` call in its hermetic section for this reason.
+A `LEAN_CACHE_ROOT` pointing at a temporary tree is a lean-cache root, so
+`use` repoints `~/.elan` at it. Anything that runs `use` against a temporary
+root must isolate `HOME` as well; `test.sh` exports a throwaway `HOME` before
+its first `use` for this reason.
 
 Inside a project the `lean-toolchain` file selects the toolchain, so wiring is
 all a consumer needs. *Outside* any project, bare `lean`/`lake` fall back to
@@ -288,16 +330,21 @@ project work without a default.
 
 ### Keeping the overlay fresh across git operations
 
-The overlay is toolchain-specific: it points at `lakes/<slug>/packages`, and a
-commit that changes `lean-toolchain` needs the overlay repointed at the new
-slug, or lake sees the deps as missing and tries (and fails) to fetch them.
-`use` installs git hooks that repoint automatically. They all funnel through
-`lean-cache refresh`, which compares the slug embedded in the live overlay
-(`readlink .lake/packages/mathlib`) against the slug the current `lean-toolchain`
-normalizes to and re-overlays only on a mismatch. The check reads a single
-symlink — no fetch, no guess — so it is cheap enough to run on every ref update.
+The overlay depends on `lean-toolchain` (which version's tree) and on
+`lake-manifest.json` (which packages may be linked). A commit that changes
+either needs the overlay re-planned: a stale link to a package the new
+manifest pins elsewhere would let Lake check out the new revision inside the
+shared tree. `use` installs git hooks that re-plan automatically. They all
+funnel through `lean-cache refresh`, which compares the overlay stamp
+(`.lake/lean-cache-overlay`: shared directory and manifest hash) with the
+current state and runs `use` only on a difference. The check reads one small
+file and hashes the manifest, so it is cheap enough to run on every ref
+update.
 
-Three hooks are installed:
+Hooks go in the directory `git rev-parse --git-path hooks` names. With
+`core.hooksPath` set, that directory belongs to whatever manages it, so `use`
+installs no hooks and says so; the user can call `lean-cache refresh` from
+their own hook. Three hooks are installed:
 
 - **post-checkout** — `git checkout` / `switch` / `worktree add`.
 - **reference-transaction** — the only stock hook that also fires on
@@ -318,9 +365,9 @@ ref updates.
 
 ### Self-healing a dangling overlay on build
 
-`refresh`'s staleness check only reads the slug encoded in the live overlay's
-`readlink` text — it never checks whether that target still resolves. That's
-fine for the toolchain-bump case it exists for, but it means a version
+`refresh`'s staleness check only reads the overlay stamp — it never checks
+whether the links still resolve. That is enough for the version and manifest
+changes it exists for, but it means a version
 `uninstall`ed out from under a worktree that still points at it (or an overlay
 otherwise mangled by hand) would look "current" to `refresh` forever, so the
 hooks alone would never repair it. `lean-cache build` (and, via the shim, bare
@@ -379,16 +426,18 @@ owner-owned store with an owner-path publish remains possible if ever needed.)
 
 ### `publish-build`
 
-`lean-cache publish-build [path]` runs `lake build` to completion, then
-snapshots `.lake/build/{lib,ir}` under the build-store mutex shared with seeding
-and pruning. It checks HEAD and tree cleanliness before building, after
+`lean-cache publish-build [path]` runs `lake build` to completion, then copies
+`.lake/build/{lib,ir}` into a scratch directory `$BUILDS/.incoming.*` without
+holding any lock. It checks HEAD and tree cleanliness before building, after
 building, and after copying. A detected change refuses publication. These
 checks are not an isolated build: callers must avoid concurrent source edits
-and builds in the publishing worktree.
+and builds in the publishing worktree. It then takes the build-store lock
+exclusively and renames the scratch directory into place. Pruning removes
+scratch directories older than a day, which an interrupted publish leaves.
 
 Replacement retains the previous entry in a `.old` directory until the new
-entry is installed. Readers cannot observe the rename interval because they
-hold the same mutex. A failed rename restores the previous entry; seeding,
+entry is installed. Seeders cannot observe the rename interval because they
+hold the same lock in shared mode. A failed rename restores the previous entry; seeding,
 publishing, and pruning recover a backup left by an interrupted replacement.
 The manifest records `published_at` for rotation.
 
@@ -418,7 +467,7 @@ main). `publish-build` rotates the repo it just wrote; `lean-cache prune-builds
 `lean-cache seed-build [path]` is called automatically at the end of `use` and
 by `refresh` — so both overlay hooks (post-checkout and reference-transaction)
 reach it, and a checkout that lands on a published commit seeds even when the
-overlay slug is unchanged. It seeds a worktree's `.lake/build` from the store
+overlay is current. It seeds a worktree's `.lake/build` from the store
 **only** when the worktree's HEAD exactly matches a stored build's commit **and**
 the toolchain slug matches. On any mismatch — or no stored build — it seeds
 nothing and lets the normal cold/incremental build run. It never approximates, so
@@ -427,7 +476,8 @@ source and dependency freshness when building; matching HEAD alone does not
 imply an unmodified working tree.
 
 When HEAD does match, seeding copies into a temporary directory under
-`.lake/build` while holding the store mutex. Only after copying succeeds does
+`.lake/build` while holding the store lock in shared mode, so several
+worktrees seed at once. Only after copying succeeds does
 it replace local `lib`/`ir`, dropping orphan artifacts. A copy failure leaves
 the existing local build intact. Callers must avoid concurrent builds in the
 same worktree while seeding. It does
@@ -475,9 +525,8 @@ a Lake project so a recycler can call it unconditionally.
 
 Instances should run bare `lake build` and the LSP as on stock Lean and never
 touch `lean-cache` commands or manage build timeouts. A transparent shim makes
-that so. `deploy.sh` installs `bin/lake-shim` as `$(dirname BIN)/lake` — on the
-fleet `/opt/bots/bin/lake`, which sits at PATH position 2, ahead of the real
-`lake` (an ELF at `~/bin/lake`), so it wins.
+that so. `deploy.sh` installs `bin/lake-shim` as `$(dirname BIN)/lake`. It
+takes effect when that directory comes before the real `lake` on `PATH`.
 
 The shim carries a `LEAN_CACHE_LAKE_SHIM` marker and resolves the real `lake` as
 the first `lake` on PATH without that marker (falling back to the active elan
@@ -517,14 +566,16 @@ held (fd 8) until the process exits; a child build inherits
 `LEAN_CACHE_BUILD_SLOT_HELD` and rides the parent's slot rather than deadlocking
 on it. `LEAN_CACHE_BUILD_SLOTS=0` disables serialization.
 
-Without `flock(1)`, build slots run unserialized with a warning. Correctness
-mutexes use atomic `mkdir` instead: install and uninstall share a version lock,
-and publishers, seeders, and pruning share `$BUILDS/.store.lock.d`. With flock,
-the latter uses `$BUILDS/.store.lock`. Both mutex backends fail promptly on
-contention, allowing the caller to retry; hook callers skip a busy seed.
-Directory mutexes are removed on normal exit. A killed holder can leave one
-behind; remove it only after confirming no operation still holds it. Keep the
-available lock backend consistent across concurrent invocations.
+Correctness locks: install and uninstall of a version take
+`lakes/.<slug>.lock` exclusively. Seeding takes `$BUILDS/.store.lock` shared;
+publishing and pruning take it exclusively. A contended lock prints `waiting
+for lock` and waits up to `LEAN_CACHE_LOCK_WAIT` seconds (3600 for the
+version lock, 300 for the store), then fails. `use`'s opportunistic prune does
+not wait. Without `flock(1)`, build slots run unserialized with a warning, and
+the correctness locks are atomic `mkdir` directories (`<lock>.d`), exclusive
+for every caller. Directory locks are removed on normal exit. A killed holder
+can leave one behind; remove it only after confirming no operation still holds
+it. Keep the available lock backend consistent across concurrent invocations.
 
 ### Foreground bail on a cold build
 
@@ -690,9 +741,11 @@ The event log measures whether the warm-build machinery fires; `verify`
 measures whether the cache's own invariants still hold. It re-checks, over the
 whole configured cache, everything `install` establishes at write time but
 nothing enforces afterward: mathlib oleans present per version, no group- or
-other-writable path (the single-writer invariant itself), everything owned by
-`OWNER`, `core.fileMode=false` on every package repo, elan toolchains and
-`lakes/<slug>` dirs in sync in both directions, and no `.build.*`/
+other-writable path (the single-writer invariant itself), sealed package trees
+(an owner-writable path is a warning), everything owned by `OWNER`,
+`core.fileMode=false` on every package repo, elan toolchains and
+`lakes/<slug>` dirs in sync in both directions when the cache owns its elan,
+and no `.build.*`/
 `.packages.incoming.*`/`.packages.old.*` scratch left over from an install
 interrupted mid-flight (a fresh one is skipped — it may be a live install).
 
@@ -708,11 +761,9 @@ wrapper can page on the exit code alone. It ends with a `verify` event
 (`fails=N warns=N ok=0/1`) in the same log `stats` reads, so a FAIL streak is
 visible there too.
 
-The group/other-writable FAIL has a single-writer remedy: `lean-cache fix-perms
-[version]` re-runs the install-time `normalize_perms` pass over the lake cache
-(one version or all) as OWNER, putting a stray writable file that drifted in
-back to owner-writable/group-read without a hand `chmod`; verify's FAIL line
-names it. It covers `$LAKES` only — elan owns `$ELAN_HOME` and normalizing that
+The writable-path FAIL and the unsealed warning have one remedy:
+`lean-cache fix-perms [version]` re-seals the lake cache (one version or all)
+as OWNER; verify's FAIL line names it. It covers `$LAKES` only — elan owns `$ELAN_HOME` and normalizing that
 tree wholesale is riskier than the drift is worth. Owner-only, so it re-execs
 via the same sudoers rule as `install`/`fix-filemode`.
 
@@ -744,7 +795,8 @@ The deployment steps are:
 
 1. installs `bin/lean-cache` to `BIN` (redirected to the handler output when applicable),
 2. when `INSTALL_LAKE_SHIM=1`, installs the transparent `lake` shim
-   (`bin/lake-shim`) beside the CLI as `lake`,
+   (`bin/lake-shim`) beside the CLI as `lake`, and fails rather than replace a
+   `lake` there that is not the shim,
 3. ensures `ROOT/{lakes,elan}` exist `2755`,
 4. ensures the event-log dir (`LOG_DIR`, default `ROOT/log`) exists `3775`
    (setgid+sticky, group `GROUP`), so any group member writes its own
@@ -761,8 +813,11 @@ pinned toolchain the first time it is needed; pruning is manual via
 `lib/config.sh`, the overlay/hooks scenarios, multi-project discovery, build
 seeding, the warm/cold build policy, `slots`, the opportunistic prune on `use`,
 the `lake` shim, store rotation and retention, the event log and `stats`,
-`verify` and `fix-perms`. It touches neither the real
-cache nor the network.
+`verify` and `fix-perms`, manifest-gated linking, sealing, lock sharing and
+waiting, `unuse`, and elan wiring. It touches neither the real cache nor the
+network, and runs without substrate (as in CI) as well as under it.
+`test-real-lean.sh` repeats the build-reuse and package-sharing checks with a
+real toolchain.
 
 The suite is split into hermetic groups run in parallel, and into a push tier
 (what this deploy gate pays for) and a nightly tier. See `docs/testing.md` for
@@ -785,8 +840,17 @@ step.
   by the consumer overlay (above), not added to the shared cache — so they
   cost a few project-local symlinks and a local clone, never a shared-tree
   conflict.
-- **Orphan RC toolchains.** `v4.29.0-rc7` and `v4.30.0-rc2` are dropped by
-  `admin/migrate-ownership.sh` (no corresponding lake cache).
+- **Release tags only.** The cache is keyed by toolchain and holds mathlib at
+  the matching release tag. A project pinning another mathlib commit, or a
+  dependency at another revision, gets its own clone of the affected packages
+  (see "Which packages are linked").
+- **Lake's artifact cache.** With `LAKE_ARTIFACT_CACHE=true` (or
+  `enableArtifactCache`), Lake moves dependency artifacts into its cache and
+  fails with `operation not permitted` on a shared tree owned by another
+  user. The two cannot currently be combined on a shared host.
+- **Seeding races a build in the same worktree.** A checkout hook seeds
+  `.lake/build`; a `lake build` running in that worktree at the same moment
+  can see a mix. One agent per worktree avoids it.
 - **Disk.** Each version is ~7–9 GB. No automatic GC; `uninstall` is manual.
 - **Build store rotation.** The warm-build store keeps the newest build per
   (repo, project, toolchain) indefinitely and drops other builds past `BUILD_KEEP_DAYS`
@@ -797,8 +861,8 @@ step.
   store no one ever `use`s again (and that stopped being published to) still
   keeps its last build indefinitely; a cron `prune-builds` covers that
   edge case if wanted.
-- **Toolchain removal.** `uninstall` removes both a version's lake cache and its
-  elan toolchain, independently and idempotently — a re-run on a half-removed
+- **Toolchain removal.** When the cache owns its elan, `uninstall` removes both
+  a version's lake cache and its elan toolchain, independently and idempotently — a re-run on a half-removed
   version finishes whichever side is left. It skips the toolchain (with a note)
   when it is elan's default, since removing that breaks elan, and warns that any
   project pinning the removed toolchain via `lean-toolchain` will no longer

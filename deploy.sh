@@ -66,6 +66,11 @@ install_atomic "$REPO_DIR/bin/lean-cache" "$BIN_DST"
 # a real lake that happens to sit there.
 LAKE_SHIM_DST="$(dirname "$BIN_DST")/lake"
 if [[ "$INSTALL_LAKE_SHIM" == 1 ]]; then
+  if [[ -e "$LAKE_SHIM_DST" || -L "$LAKE_SHIM_DST" ]] \
+     && ! grep -q 'LEAN_CACHE_LAKE_SHIM' "$LAKE_SHIM_DST" 2>/dev/null; then
+    echo "deploy.sh: $LAKE_SHIM_DST exists and is not the lean-cache shim; not replacing it (INSTALL_LAKE_SHIM=1)" >&2
+    exit 1
+  fi
   log "installing $LAKE_SHIM_DST"
   install_atomic "$REPO_DIR/bin/lake-shim" "$LAKE_SHIM_DST"
 elif [[ "$HANDLER_DEPLOY" == 0 ]] && grep -q 'LEAN_CACHE_LAKE_SHIM' "$LAKE_SHIM_DST" 2>/dev/null; then

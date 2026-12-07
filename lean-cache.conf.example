@@ -13,7 +13,7 @@
 #   /etc/lean-cache/lean-cache.conf        system config (multi-user: readers
 #                                          find owner/root here)
 # Each setting also has an env override (LEAN_CACHE_OWNER/_GROUP/_ROOT/_BIN/
-# _INSTALL_LAKE_SHIM/_LOG_DIR) that beats the file.
+# _ELAN_DIR/_INSTALL_LAKE_SHIM/_LOG_DIR) that beats the file.
 #
 # Defaults: OWNER=current user, GROUP=current group,
 #           ROOT=~/.local/share/lean-global-cache, BIN=~/.local/bin/lean-cache,
@@ -23,6 +23,12 @@ OWNER=hostbot                 # the single writer that owns the cache
 GROUP=bots
 ROOT=/opt/bots/lean           # cache tree: lakes/, elan/
 BIN=/opt/bots/bin/lean-cache  # install path; the sudoers re-exec target
+
+# Toolchain store (ELAN_HOME) the cache installs into and runs Lean from.
+# Defaults to $ROOT/elan when ROOT is set here or in LEAN_CACHE_ROOT, else to
+# the caller's own ELAN_HOME or ~/.elan. `use` links users' ~/.elan to it only
+# when it is $ROOT/elan. Env override: LEAN_CACHE_ELAN_DIR.
+# ELAN_DIR=/opt/lean/elan
 
 # Install the transparent `lake` shim ahead of the real lake on PATH, so bare
 # `lake build` routes through the shared build-slot policy. Off by default; set

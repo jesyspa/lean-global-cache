@@ -1,0 +1,29 @@
+name: ci
+on:
+  push:
+  pull_request:
+
+jobs:
+  suite:
+    name: hermetic suite
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./test.sh
+
+  real-lean:
+    name: end-to-end with a real Lean toolchain
+    runs-on: ubuntu-latest
+    env:
+      LEAN_TOOLCHAIN: leanprover/lean4:v4.30.0
+    steps:
+      - uses: actions/checkout@v4
+      - name: install elan and the toolchain
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --no-modify-path --default-toolchain none
+          "$HOME/.elan/bin/elan" toolchain install "$LEAN_TOOLCHAIN"
+      - name: test-real-lean.sh
+        run: |
+          dir="$HOME/.elan/toolchains/$(printf '%s' "$LEAN_TOOLCHAIN" | sed 's|/|--|; s|:|---|')"
+          bash test-real-lean.sh "$dir"

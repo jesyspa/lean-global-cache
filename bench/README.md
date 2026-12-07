@@ -51,7 +51,7 @@ is 1 if any trial failed.
 
 Commands run in an environment built from scratch (only proxy variables are
 inherited), with `HOME`, `XDG_*`, `MATHLIB_CACHE_DIR`, `TMPDIR`, `ELAN_HOME`,
-`LAKE_CACHE_DIR`, `LEAN_CACHE_ROOT` and `LEAN_CACHE_BUILDS` inside the run
+`LAKE_CACHE_DIR`, `LEAN_CACHE_ROOT`, `LEAN_CACHE_ELAN_DIR` and `LEAN_CACHE_BUILDS` inside the run
 directory, and no lean-cache config file. The host's `~/.elan`, `~/.cache` and
 shared caches are not used. The `lean-cache` under test is this checkout's
 `bin/lean-cache`.

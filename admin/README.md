@@ -31,4 +31,6 @@ Order:
    step on hosts whose sudoers file predates that `Defaults` line.
 
 After all three, deploy the repo through the hostbot deploy-handler as usual;
-`deploy.sh` installs the CLI.
+`deploy.sh` installs the CLI. Then run `lean-cache fix-perms` as OWNER: the
+migration leaves package trees owner-writable, and `fix-perms` seals them
+read-only for the owner too (`lean-cache verify` warns until it has run).

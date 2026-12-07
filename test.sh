@@ -13,19 +13,22 @@
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# A managed host provides substrate: the suite then runs in its private-scratch
+# context and honours its test scopes (docs/substrate/testing.md). Elsewhere,
+# such as CI or a user's machine, the suite runs directly.
 _scratch_lib="${BOTS_HOST_SOURCE_ROOT:-${BOTS_LIB:-/opt/bots/lib}}"
-if [[ -z "${BOTS_PRIVATE_SCRATCH:-}" ]]; then
-    exec python3 -I "$_scratch_lib/substrate/testkit/private_scratch.py" run -- bash "$REPO_DIR/test.sh" "$@"
+if [[ -f "$_scratch_lib/substrate/testkit/private_scratch.py" ]]; then
+  if [[ -z "${BOTS_PRIVATE_SCRATCH:-}" ]]; then
+      exec python3 -I "$_scratch_lib/substrate/testkit/private_scratch.py" run -- bash "$REPO_DIR/test.sh" "$@"
+  fi
+  python3 -I "$_scratch_lib/substrate/testkit/private_scratch.py" verify
+  scope_selection="$(PYTHONPATH="$_scratch_lib" python3 -P -m substrate.test_scope select)"
+  if [[ "$scope_selection" != all ]]; then
+    echo "no tests selected at this scope"
+    exit 0
+  fi
 fi
-python3 -I "$_scratch_lib/substrate/testkit/private_scratch.py" verify
 unset _scratch_lib
-
-# Test scopes: docs/substrate/testing.md § Test scopes.
-scope_selection="$(PYTHONPATH="${BOTS_HOST_SOURCE_ROOT:-${BOTS_LIB:-/opt/bots/lib}}" python3 -P -m substrate.test_scope select)"
-if [[ "$scope_selection" != all ]]; then
-  echo "no tests selected at this scope"
-  exit 0
-fi
 CLI="$REPO_DIR/bin/lean-cache"
 
 # The cold-build policy reads CLAUDE_BASH_MODE *and* CLAUDECODE (see
@@ -63,7 +66,29 @@ gitc() { git -C "$1" -c user.email=t@t -c user.name=t "${@:2}"; }
 # hook side effects are not what the case asserts: every commit/checkout in a
 # `use`d repo otherwise re-enters the CLI, which dwarfs the git call itself.
 gitq() { git -C "$1" -c core.hooksPath=/dev/null -c user.email=t@t -c user.name=t "${@:2}"; }
-pin() { printf 'leanprover/lean4:%s\n' "$1" > "$2/lean-toolchain"; }
+# pin <version> <dir>: pin the toolchain, and write the lake-manifest.json a
+# project on that version's mathlib tag has, with the revisions the fixture
+# cache holds for that version (a fixed placeholder when it holds none).
+pin() {
+  printf 'leanprover/lean4:%s\n' "$1" > "$2/lean-toolchain"
+  local slug="${1//./-}" p rev entries=""
+  for p in mathlib batteries; do
+    rev="$(cat "${LEAN_CACHE_ROOT:-/nonexistent}/lakes/$slug/packages/$p/.git/HEAD" 2>/dev/null || printf '%040d' 0)"
+    entries+="${entries:+,
+  }{\"url\": \"https://example.invalid/$p\", \"type\": \"git\", \"subDir\": null, \"rev\": \"$rev\", \"name\": \"$p\", \"inputRev\": \"$1\", \"inherited\": $([[ $p == mathlib ]] && echo false || echo true)}"
+  done
+  printf '{"version": "1.1.0",\n "packagesDir": ".lake/packages",\n "packages":\n [%s],\n "name": "p"}\n' "$entries" > "$2/lake-manifest.json"
+}
+# mkpkg <dir> [dep...]: a cached package checkout as Lake leaves one: a git
+# repo at a detached HEAD, whose own manifest lists its dependencies.
+mkpkg() {
+  local d="$1" dep deps=""; shift
+  mkdir -p "$d"
+  for dep in "$@"; do deps+="${deps:+, }{\"type\": \"git\", \"name\": \"$dep\", \"rev\": \"x\"}"; done
+  printf '{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [%s]}\n' "$deps" > "$d/lake-manifest.json"
+  gitq "$d" init -q; gitq "$d" add -A; gitq "$d" commit -qm "pkg $d"; gitq "$d" checkout -q --detach
+  gitq "$d" remote add origin "https://example.invalid/${d##*/}"
+}
 live_slug() { # slug the project's overlay currently points its mathlib at
   local t; t="$(readlink "$1/.lake/packages/mathlib" 2>/dev/null || true)"
   t="${t%/packages/mathlib}"; basename "$t"
@@ -80,15 +105,15 @@ mode()    { stat -c '%a' "$1" 2>/dev/null; }
 # /tmp, shared with real host builds and with every other group, so pin it here
 # too.
 new_cache() {
-  TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+  TMP="$(mktemp -d)"; trap 'chmod -R u+w "$TMP" 2>/dev/null; rm -rf "$TMP"' EXIT
   export LEAN_CACHE_ROOT="$TMP/cache" LEAN_CACHE_BIN="$CLI" HOME="$TMP/home" \
          LEAN_CACHE_BUILDS="$TMP/builds" \
-         LEAN_CACHE_BUILD_LOCK_DIR="$TMP"
+         LEAN_CACHE_BUILD_LOCK_DIR="$TMP" LEAN_CACHE_LOCK_WAIT=0
   mkdir -p "$HOME"
   local slug
   for slug in v4-30-0 v4-31-0; do
-    mkdir -p "$TMP/cache/lakes/$slug/packages/mathlib" \
-             "$TMP/cache/lakes/$slug/packages/batteries"
+    mkpkg "$TMP/cache/lakes/$slug/packages/batteries"
+    mkpkg "$TMP/cache/lakes/$slug/packages/mathlib" batteries
   done
 }
 
@@ -251,6 +276,12 @@ check "XDG config file is read" \
   "/tmp/from-xdg-conf" \
   "$(env -u LEAN_CACHE_CONF -u LEAN_CACHE_ROOT XDG_CONFIG_HOME="$_xdg" "$CLI" config | awk '$1=="root:"{print $2}')"
 rm -rf "$_xdg"
+check "configured root keeps toolchains under it" "/tmp/x/elan" \
+  "$(cfg_field LEAN_CACHE_ROOT=/tmp/x elan)"
+check "personal cache uses the caller's ELAN_HOME" "/tmp/my-elan" \
+  "$(env -u LEAN_CACHE_ROOT -u ROOT ELAN_HOME=/tmp/my-elan LEAN_CACHE_CONF=/nonexistent "$CLI" config | awk '$1=="elan:"{print $2}')"
+check "LEAN_CACHE_ELAN_DIR overrides both" "/tmp/e" \
+  "$(cfg_field LEAN_CACHE_ROOT=/tmp/x LEAN_CACHE_ELAN_DIR=/tmp/e elan)"
 
 echo "== config block parity (bin/lean-cache vs lib/config.sh) =="
 # The config-resolution block at the top of bin/lean-cache is inlined from
@@ -485,6 +516,7 @@ check "refresh on a root with no Lake projects exits 0"  "0" "$rc"
 
 # An explicit version bypasses the sweep entirely: it overlays the given path
 # directly, even though that path itself has no lean-toolchain.
+mkdir -p "$TMP/mrpin"; pin v4.30.0 "$TMP/mrpin"; cp "$TMP/mrpin/lake-manifest.json" "$MR/"
 "$CLI" use v4.30.0 "$MR" >/dev/null 2>&1
 check "explicit version overlays the root directly" "v4-30-0" "$(live_slug "$MR")"
 
@@ -581,6 +613,17 @@ check "use repoints a wrong ~/.elan link"     "$TMP/cache/elan" "$(elink "$EW")"
 ER="$TMP/eh-real"; mkdir -p "$ER/.elan/bin"; : > "$ER/.elan/bin/lean"
 HOME="$ER" "$CLI" use "$EP" >/dev/null 2>&1
 check "use preserves a real ~/.elan"          "yes" "$(realdir "$ER/.elan")"
+EO="$TMP/eh-own"; mkdir -p "$EO" "$TMP/data/elan/bin"; ln -s "$TMP/data/elan" "$EO/.elan"
+HOME="$EO" "$CLI" use "$EP" >/dev/null 2>&1
+check "use leaves a link to a non-cache elan (wire_elan's lakes/ sibling test)" "$TMP/data/elan" "$(elink "$EO")"
+EM="$TMP/eh-moved"; mkdir -p "$EM" "$TMP/oldroot/lakes" "$TMP/oldroot/elan"
+ln -s "$TMP/oldroot/elan" "$EM/.elan"
+HOME="$EM" "$CLI" use "$EP" >/dev/null 2>&1
+check "use repoints a link into another lean-cache root" "$TMP/cache/elan" "$(elink "$EM")"
+EN="$TMP/eh-none"; mkdir -p "$EN"
+HOME="$EN" LEAN_CACHE_ELAN_DIR="$TMP/data/elan" "$CLI" use "$EP" >/dev/null 2>&1
+check "use leaves ~/.elan alone for a caller-owned elan (wire_elan's CACHE_OWNS_ELAN guard)" "no" \
+  "$([[ -e "$EN/.elan" || -L "$EN/.elan" ]] && echo yes || echo no)"
 }
 
 group_elancmds() {
@@ -645,6 +688,16 @@ check "uninstall removes the lake cache"      "no"  "$(has_dir "$TMP/cache/lakes
 check "uninstall removes the toolchain"       "no"  "$(grep -qxF "$UTC" "$ELAN_STATE" && echo yes || echo no)"
 check "uninstall warns pinning projects break" "yes" \
   "$(printf '%s' "$out" | grep -qi 'no longer build' && echo yes || echo no)"
+
+mkdir -p "$TMP/cache/lakes/$USLUG/packages/mathlib"
+printf '%s\n' "$UTC" > "$ELAN_STATE"
+PATH="$ELANSTUB:$PATH" ELAN_STATE_FILE="$ELAN_STATE" LEAN_CACHE_ELAN_DIR="$TMP/own-elan" \
+  "$CLI" uninstall 4.77.0 >/dev/null 2>&1
+check "uninstall with a caller-owned elan removes the lake cache" "no" "$(has_dir "$TMP/cache/lakes/$USLUG")"
+check "uninstall with a caller-owned elan keeps the toolchain"    "yes" \
+  "$(grep -qxF "$UTC" "$ELAN_STATE" && echo yes || echo no)"
+printf '%s\n' "$UTC" > "$ELAN_STATE"; mkdir -p "$TMP/cache/lakes/$USLUG/packages/mathlib"
+PATH="$ELANSTUB:$PATH" ELAN_STATE_FILE="$ELAN_STATE" "$CLI" uninstall 4.77.0 >/dev/null 2>&1
 
 # (b) Idempotent re-run on a half-removed version (lake cache already gone,
 # toolchain still lingering — the current real state of 4.28.0) finishes the job.
@@ -1014,6 +1067,15 @@ done
 rc=0; "$CLI" prune-builds --keep-days 0 >/dev/null 2>&1 || rc=$?
 check "pruning respects store mutex" "1" "$rc"
 flock -u 7; exec 7>&-
+
+exec 7>"$LEAN_CACHE_BUILDS/.store.lock"; flock -s 7
+rc=0; "$CLI" seed-build "$M/a" >/dev/null 2>&1 || rc=$?
+check "seed proceeds while another reader holds the store" "0" "$rc"
+rc=0; PATH="$STUB:$PATH" "$CLI" publish-build "$M/a" >/dev/null 2>&1 || rc=$?
+check "publish is excluded by a reader" "1" "$rc"
+flock -u 7; exec 7>&-
+rc=0; PATH="$STUB:$PATH" "$CLI" publish-build "$M/a" >/dev/null 2>&1 || rc=$?
+check "publish proceeds once the reader leaves" "0" "$rc"
 
 # A crashed replacement retains a recoverable prior snapshot.
 mv "$store" "$store.old"
@@ -1478,7 +1540,8 @@ echo "== overlay self-heal on build (hermetic) =="
 # A project whose shared-cache overlay has gone dangling (e.g. its version was
 # uninstalled from underneath it) must be silently repaired by `build` before
 # it runs lake — no manual `lean-cache use` required.
-mkdir -p "$TMP/cache/lakes/v9-2-0/packages/mathlib" "$TMP/cache/lakes/v9-2-0/packages/batteries"
+mkpkg "$TMP/cache/lakes/v9-2-0/packages/batteries"
+mkpkg "$TMP/cache/lakes/v9-2-0/packages/mathlib" batteries
 OV="$TMP/selfheal"; mkdir -p "$OV/Proj"; gitq "$OV" init -q
 pin v9.2.0 "$OV"; printf 'name="p"\n' > "$OV/lakefile.toml"
 printf '.lake/\n' > "$OV/.gitignore"; printf 'def o := 1\n' > "$OV/Proj/O.lean"
@@ -1624,7 +1687,8 @@ mkdir -p "$VROOT/lakes/v9-1-0/packages/mathlib/.lake/build" \
 : > "$VROOT/elan/bin/lean"
 gitc "$VROOT/lakes/v9-1-0/packages/batteries" init -q
 gitc "$VROOT/lakes/v9-1-0/packages/batteries" config core.fileMode false
-chmod -R u=rwX,go=rX "$VROOT"  # normalize_perms' own baseline, so a loose umask can't fake a violation
+chmod -R u=rwX,go=rX "$VROOT"  # the install baseline, so a loose umask can't fake a violation
+chmod -R a-w "$VROOT/lakes/v9-1-0/packages"   # installed package trees are sealed
 
 VELANSTUB="$TMP/velanstub"; mkdir -p "$VELANSTUB"
 cat > "$VELANSTUB/elan" <<'EL'
@@ -1642,6 +1706,12 @@ rc=0; out="$(run_verify 2>&1)" || rc=$?
 check "clean cache verifies ok (exit 0)"    "0" "$rc"
 check "clean cache: no FAIL lines"          "no" "$(grep -q FAIL <<<"$out" && echo yes || echo no)"
 check "clean cache: no warn lines"          "no" "$(grep -q '  warn  ' <<<"$out" && echo yes || echo no)"
+
+chmod -R u+w "$VROOT/lakes/v9-1-0/packages"
+rc=0; out="$(run_verify 2>&1)" || rc=$?
+check "unsealed package tree -> exit 0 (warn only)" "0" "$rc"
+check "unsealed package tree warning names v9-1-0" "yes" \
+  "$(grep '  warn  ' <<<"$out" | grep -q 'v9-1-0' && echo yes || echo no)"
 check "clean cache: oleans check passes"    "yes" "$(grep -q 'mathlib oleans present' <<<"$out" && echo yes || echo no)"
 
 # Violation 1: a group-writable file trips the single-writer invariant itself.
@@ -1797,6 +1867,10 @@ check "disabling shim removes managed shim"          "no" "$([[ -e "$TMP/bin/lak
 printf '#!/usr/bin/env bash\necho foreign\n' > "$TMP/bin/lake"; chmod +x "$TMP/bin/lake"
 run_deploy
 check "disabling shim preserves foreign lake"       "foreign" "$("$TMP/bin/lake")"
+printf 'INSTALL_LAKE_SHIM=1\n' >> "$DCONF"
+rc=0; run_deploy || rc=$?
+check "enabling shim over a foreign lake fails"     "1" "$rc"
+check "enabling shim preserves foreign lake"        "foreign" "$("$TMP/bin/lake")"
 
 # The owner guard must fire before creating any destination.
 BADROOT="$TMP/bad-cache"; BADBIN="$TMP/bad-bin/lean-cache"
@@ -1807,10 +1881,164 @@ check "deploy rejects the wrong owner"               "1" "$rc"
 check "wrong-owner deploy writes nothing"            "no" "$([[ -e "$BADROOT" || -e "$BADBIN" ]] && echo yes || echo no)"
 }
 
+group_compat() {
+new_cache
+echo "== dependency compatibility (hermetic) =="
+# A project shares a cached package only when its lake-manifest.json pins the
+# cached revision and the package's shared dependencies are shared too. Lake
+# updates a linked package whose revision differs in place, inside the cache.
+linked() { [[ -L "$1/.lake/packages/$2" ]] && echo yes || echo no; }
+swap_rev() { # swap_rev <manifest> <old> <new>
+  sed "s|$2|$3|" "$1" > "$1.new" && mv "$1.new" "$1"
+}
+CACHE30="$TMP/cache/lakes/v4-30-0/packages"
+ML30="$(cat "$CACHE30/mathlib/.git/HEAD")"; BT30="$(cat "$CACHE30/batteries/.git/HEAD")"
+OTHER="$(printf '%040d' 7)"
+CP="$TMP/compat"; new_lake_project "$CP" v4.30.0 A 'def a := 1'
+"$CLI" use "$CP" >/dev/null 2>&1
+check "matching manifest shares mathlib"   "yes" "$(linked "$CP" mathlib)"
+check "matching manifest shares batteries" "yes" "$(linked "$CP" batteries)"
+
+swap_rev "$CP/lake-manifest.json" "$ML30" "$OTHER"
+gitc "$CP" commit -qam "move mathlib"
+check "a commit moving the mathlib pin unshares mathlib" "no"  "$(linked "$CP" mathlib)"
+check "batteries stays shared"                          "yes" "$(linked "$CP" batteries)"
+out="$("$CLI" use "$CP" 2>&1)"
+check "use reports mathlib with both revisions" "yes" \
+  "$(grep mathlib <<<"$out" | grep "${OTHER:0:12}" | grep -q "${ML30:0:12}" && echo yes || echo no)"
+st="$("$CLI" status "$CP" 2>&1)"
+check "status lists batteries as a linkable package" "yes" "$(grep -q '^  batteries ' <<<"$st" && echo yes || echo no)"
+check "status reports mathlib with both revisions" "yes" \
+  "$(grep mathlib <<<"$st" | grep "${OTHER:0:12}" | grep -q "${ML30:0:12}" && echo yes || echo no)"
+
+swap_rev "$CP/lake-manifest.json" "$OTHER" "$ML30"
+swap_rev "$CP/lake-manifest.json" "$BT30" "$OTHER"
+"$CLI" use "$CP" >/dev/null 2>&1
+check "an unshared dependency unshares its dependent" "no" "$(linked "$CP" mathlib)"
+check "the mismatched dependency is unshared"         "no" "$(linked "$CP" batteries)"
+
+swap_rev "$CP/lake-manifest.json" "$OTHER" "$BT30"
+"$CLI" use "$CP" >/dev/null 2>&1
+check "control: restored manifest shares mathlib again" "yes" "$(linked "$CP" mathlib)"
+swap_rev "$CP/lake-manifest.json" "example.invalid/mathlib" "example.invalid/fork/mathlib"
+out="$("$CLI" use "$CP" 2>&1)"
+check "the cached revision under another URL is unshared" "no" "$(linked "$CP" mathlib)"
+check "use reports mathlib with both URLs" "yes" \
+  "$(grep mathlib <<<"$out" | grep 'example.invalid/fork/mathlib' | grep -q "'https://example.invalid/mathlib'" && echo yes || echo no)"
+swap_rev "$CP/lake-manifest.json" "example.invalid/fork/mathlib" "example.invalid/mathlib"
+rm "$CP/lake-manifest.json"
+"$CLI" use "$CP" >/dev/null 2>&1
+check "no manifest: mathlib unshared"   "no" "$(linked "$CP" mathlib)"
+check "no manifest: batteries unshared" "no" "$(linked "$CP" batteries)"
+
+gitq "$CP" checkout -q -- lake-manifest.json
+mkdir -p "$CP/.lake/packages/mathlib"; : > "$CP/.lake/packages/mathlib/own"
+"$CLI" use "$CP" >/dev/null 2>&1
+check "a project-local package directory is kept (cmd_use's real-directory check)" "yes" \
+  "$([[ -f "$CP/.lake/packages/mathlib/own" ]] && echo yes || echo no)"
+}
+
+group_seal() {
+new_cache
+export LEAN_CACHE_OWNER="$(id -un)"
+echo "== sealed package trees (hermetic) =="
+# Installed packages are read-only for their owner too, so a consumer's Lake,
+# `lake exe cache get` or rm -rf through an overlay link cannot rewrite them.
+SSTUB="$TMP/sstub"; mkdir -p "$SSTUB"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$SSTUB/elan"
+cat > "$SSTUB/lake" <<'LK'
+#!/usr/bin/env bash
+echo "lake $*" >> "${LAKE_LOG:-/dev/null}"
+if [[ "$1 $2" == "update mathlib" ]]; then
+  mkdir -p .lake/packages/mathlib/.lake/build/lib
+  printf '%s' "${OLEAN_CONTENT:-OLE}" > .lake/packages/mathlib/.lake/build/lib/M.olean
+  git -C .lake/packages/mathlib init -q
+  printf 'src\n' > .lake/packages/mathlib/Mathlib.lean
+  git -C .lake/packages/mathlib add Mathlib.lean
+  git -C .lake/packages/mathlib -c user.name=t -c user.email=t@t commit -qm v
+  git -C .lake/packages/mathlib checkout -q --detach
+  git -C .lake/packages/mathlib remote add origin https://example.invalid/mathlib
+fi
+exit 0
+LK
+chmod +x "$SSTUB/elan" "$SSTUB/lake"; write_git_stub "$SSTUB"
+SPK="$TMP/cache/lakes/v4-61-0/packages"
+PATH="$SSTUB:$PATH" LAKE_LOG="$TMP/i61.log" "$CLI" install 4.61.0 >/dev/null 2>&1
+check "install publishes the version" "yes" "$(has_dir "$SPK/mathlib")"
+check "control: a fresh install runs lake" "yes" "$(grep -q '^lake update' "$TMP/i61.log" && echo yes || echo no)"
+check "installed tree has no owner-writable path" "" "$(find "$SPK" -perm -0200 -print -quit)"
+check "install untracks file modes in the sealed repo" "false" \
+  "$(git -C "$SPK/mathlib" config --get core.fileMode)"
+if [[ "$(id -u)" -ne 0 ]]; then
+  SP="$TMP/sealproj"; new_lake_project "$SP" v4.61.0 A 'def a := 1'
+  "$CLI" use "$SP" >/dev/null 2>&1
+  check "control: the project links the sealed mathlib" "$SPK/mathlib" "$(readlink "$SP/.lake/packages/mathlib")"
+  rm -rf "$SP/.lake/packages/mathlib/" 2>/dev/null || true
+  check "rm -rf through the overlay link leaves the cache (seal_packages)" "OLE" \
+    "$(cat "$SPK/mathlib/.lake/build/lib/M.olean" 2>/dev/null)"
+else
+  note "skip: root bypasses file modes"
+fi
+rc=0; PATH="$SSTUB:$PATH" OLEAN_CONTENT=NEW "$CLI" install --force 4.61.0 >/dev/null 2>&1 || rc=$?
+check "install --force replaces a sealed tree" "0:NEW" "$rc:$(cat "$SPK/mathlib/.lake/build/lib/M.olean")"
+check "install --force leaves no scratch" "0" \
+  "$(find "$TMP/cache/lakes/v4-61-0" -maxdepth 1 -name '.packages.*' | wc -l | tr -d ' ')"
+check "replacement tree is sealed" "" "$(find "$SPK" -perm -0200 -print -quit)"
+chmod u+w "$SPK/mathlib/.git"; git -C "$SPK/mathlib" config --unset core.fileMode; chmod u-w "$SPK/mathlib/.git"
+"$CLI" fix-filemode >/dev/null 2>&1
+check "fix-filemode works on a sealed repo" "false" "$(git -C "$SPK/mathlib" config --get core.fileMode)"
+check "fix-filemode leaves the repo sealed" "" "$(find "$SPK/mathlib/.git" -maxdepth 0 -perm -0200 -print)"
+chmod -R u+w "$SPK/mathlib/.lake"
+"$CLI" fix-perms 4.61.0 >/dev/null 2>&1
+check "fix-perms re-seals a version" "" "$(find "$SPK" -perm -0200 -print -quit)"
+PATH="$SSTUB:$PATH" "$CLI" uninstall 4.61.0 >/dev/null 2>&1
+check "uninstall removes a sealed tree" "no" "$(has_dir "$TMP/cache/lakes/v4-61-0")"
+
+mkdir -p "$TMP/cache/lakes"
+exec 7>"$TMP/cache/lakes/.v4-62-0.lock"; flock 7
+mkfifo "$TMP/inst.fifo"; : > "$TMP/i62.log"
+( PATH="$SSTUB:$PATH" LEAN_CACHE_LOCK_WAIT=600 LAKE_LOG="$TMP/i62.log" \
+    "$CLI" install 4.62.0 > "$TMP/inst.fifo" 2>&1 7>&- ) &
+ipid=$!
+exec 6<"$TMP/inst.fifo"
+while IFS= read -r line <&6; do [[ "$line" == *"waiting for lock"* ]] && break; done
+mkdir -p "$TMP/cache/lakes/v4-62-0/packages/mathlib"
+flock -u 7; exec 7>&-
+cat <&6 >/dev/null; exec 6<&-
+rc=0; wait "$ipid" || rc=$?
+check "a waiting install succeeds"                "0" "$rc"
+check "a waiting install reuses the finished tree (cmd_install's post-lock recheck)" "0" "$(grep -c '^lake' "$TMP/i62.log")"
+}
+
+group_unuse() {
+new_cache
+echo "== unuse and core.hooksPath (hermetic) =="
+UP="$TMP/unuse"; new_hooked_project "$UP"
+H="$UP/.git/hooks"
+printf '#!/bin/sh\nexit 0\n' > "$H/pre-commit"
+mkdir -p "$UP/.lake/packages/extra"
+check "control: use linked mathlib" "v4-30-0" "$(live_slug "$UP")"
+check "control: use installed the post-checkout hook" "yes" "$([[ -e "$H/post-checkout" ]] && echo yes || echo no)"
+"$CLI" unuse "$UP" >/dev/null 2>&1
+check "unuse removes shared links"         "no"  "$([[ -L "$UP/.lake/packages/mathlib" ]] && echo yes || echo no)"
+check "unuse keeps project-local packages" "yes" "$(has_dir "$UP/.lake/packages/extra")"
+for h in post-checkout reference-transaction post-commit; do
+  check "unuse removes the $h hook" "no" "$([[ -e "$H/$h" ]] && echo yes || echo no)"
+done
+check "unuse leaves a foreign hook" "yes" "$([[ -e "$H/pre-commit" ]] && echo yes || echo no)"
+
+HP="$TMP/hookspath"; new_lake_project "$HP" v4.30.0 A 'def a := 1'
+gitq "$HP" config core.hooksPath .githooks
+"$CLI" use "$HP" >/dev/null 2>&1
+check "use writes no hook into core.hooksPath (install_hooks' hooksPath guard)" "no" "$([[ -e "$HP/.githooks" ]] && echo yes || echo no)"
+check "use writes no hook into .git/hooks"     "no" "$([[ -e "$HP/.git/hooks/post-checkout" ]] && echo yes || echo no)"
+check "use still overlays with core.hooksPath set" "v4-30-0" "$(live_slug "$HP")"
+}
+
 # ------------------------------------------------------------------ runner ---
 # Groups are hermetic, so they run concurrently; their output is buffered and
 # replayed in declaration order so a parallel run reads like a serial one.
-SUITES=(review_regressions static deploy overlay_reset overlay_pick overlay_file overlay_hooks overlay_uninst multiproj hookmono pinnedroot elanwire elancmds install slots noflock seed commithint greenguard store hostslot policy shim selfheal events verify)
+SUITES=(review_regressions static deploy compat seal unuse overlay_reset overlay_pick overlay_file overlay_hooks overlay_uninst multiproj hookmono pinnedroot elanwire elancmds install slots noflock seed commithint greenguard store hostslot policy shim selfheal events verify)
 # Deferred to the nightly tier: end-to-end round-trips whose core behaviour a
 # fast-tier group already covers, and which the deploy gate should not pay for.
 # No whole group currently qualifies; see the `if slow ...` cases for the

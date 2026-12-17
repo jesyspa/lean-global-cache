@@ -32,8 +32,8 @@ if [[ -n "${BOTS_DEPLOY_OUT:-}" && "$BIN" == /opt/bots/bin/* ]]; then
 fi
 
 if [[ -n "${BOTS_DEPLOY_OUT:-}" ]]; then
-  python3 -m substrate.repo_output "$REPO_DIR" "$BOTS_DEPLOY_OUT"
-  python3 -B -P -m substrate.config_install install --source "$REPO_DIR" --owner lean-global-cache
+  bots-output emit "$REPO_DIR" "$BOTS_DEPLOY_OUT"
+  bots-output config-install install --source "$REPO_DIR" --owner lean-global-cache
 fi
 
 umask 022

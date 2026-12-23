@@ -3,14 +3,22 @@
 # Runs real Lake/Lean with isolated HOME, cache and projects; downloads nothing.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-_scratch_lib="${BOTS_HOST_SOURCE_ROOT:-${BOTS_LIB:-/opt/bots/lib}}"
-if [[ -f "$_scratch_lib/substrate/testkit/private_scratch.py" ]]; then
-  if [[ -z "${BOTS_PRIVATE_SCRATCH:-}" ]]; then
-      exec python3 -I "$_scratch_lib/substrate/testkit/private_scratch.py" run -- bash "$SCRIPT_DIR/test-real-lean.sh" "$@"
-  fi
-  python3 -I "$_scratch_lib/substrate/testkit/private_scratch.py" verify
+_scratch_bin="${BOTS_LIB:-/opt/bots/lib}/../bin/private-scratch"
+_scratch_py="${BOTS_HOST_SOURCE_ROOT:-${BOTS_LIB:-/opt/bots/lib}}/substrate/testkit/private_scratch.py"
+_private_scratch=()
+if [[ -x "$_scratch_bin" ]]; then
+  _private_scratch=("$_scratch_bin")
+# TODO: remove by 2026-12-26T02:00+00:00
+elif [[ -f "$_scratch_py" ]]; then
+  _private_scratch=(python3 -I "$_scratch_py")
 fi
-unset _scratch_lib
+if (( ${#_private_scratch[@]} )); then
+  if [[ -z "${BOTS_PRIVATE_SCRATCH:-}" ]]; then
+      exec "${_private_scratch[@]}" run -- bash "$SCRIPT_DIR/test-real-lean.sh" "$@"
+  fi
+  "${_private_scratch[@]}" verify
+fi
+unset _scratch_bin _scratch_py _private_scratch
 CLI="$SCRIPT_DIR/bin/lean-cache"
 TC="$(cd "${1:?usage: bash test-real-lean.sh /path/to/toolchain}" && pwd)"
 [[ -x "$TC/bin/lake" && -x "$TC/bin/lean" ]] || exit 2

@@ -13,22 +13,26 @@
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# A managed host provides substrate: the suite then runs in its private-scratch
-# context and honours its test scopes (docs/substrate/testing.md). Elsewhere,
-# such as CI or a user's machine, the suite runs directly.
-_scratch_lib="${BOTS_HOST_SOURCE_ROOT:-${BOTS_LIB:-/opt/bots/lib}}"
-if [[ -f "$_scratch_lib/substrate/testkit/private_scratch.py" ]]; then
-  if [[ -z "${BOTS_PRIVATE_SCRATCH:-}" ]]; then
-      exec python3 -I "$_scratch_lib/substrate/testkit/private_scratch.py" run -- bash "$REPO_DIR/test.sh" "$@"
-  fi
-  python3 -I "$_scratch_lib/substrate/testkit/private_scratch.py" verify
-  scope_selection="$(PYTHONPATH="$_scratch_lib" python3 -P -m substrate.test_scope select)"
-  if [[ "$scope_selection" != all ]]; then
-    echo "no tests selected at this scope"
-    exit 0
-  fi
+[[ "${BOTS_TEST_KIND:-}" != integration ]] || exit 0
+# A managed host provides private-scratch: the suite then runs in its context
+# (docs/substrate/testing.md). Elsewhere, such as CI or a user's machine, the
+# suite runs directly.
+_scratch_bin="${BOTS_LIB:-/opt/bots/lib}/../bin/private-scratch"
+_scratch_py="${BOTS_HOST_SOURCE_ROOT:-${BOTS_LIB:-/opt/bots/lib}}/substrate/testkit/private_scratch.py"
+_private_scratch=()
+if [[ -x "$_scratch_bin" ]]; then
+  _private_scratch=("$_scratch_bin")
+# TODO: remove by 2026-12-26T02:00+00:00
+elif [[ -f "$_scratch_py" ]]; then
+  _private_scratch=(python3 -I "$_scratch_py")
 fi
-unset _scratch_lib
+if (( ${#_private_scratch[@]} )); then
+  if [[ -z "${BOTS_PRIVATE_SCRATCH:-}" ]]; then
+      exec "${_private_scratch[@]}" run -- bash "$REPO_DIR/test.sh" "$@"
+  fi
+  "${_private_scratch[@]}" verify
+fi
+unset _scratch_bin _scratch_py _private_scratch
 CLI="$REPO_DIR/bin/lean-cache"
 
 # The cold-build policy reads CLAUDE_BASH_MODE *and* CLAUDECODE (see

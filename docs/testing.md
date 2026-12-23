@@ -7,10 +7,9 @@ network. `test-real-lean.sh` builds with a real Lean toolchain.
 ## Where it runs
 
 Both scripts need only bash, git, python3 and coreutils, and CI
-(`.github/workflows/ci.yml`) runs both on Linux. On a host where the bots
-deployment library is installed (found through `BOTS_HOST_SOURCE_ROOT`,
-`BOTS_LIB` or its default path), both re-run themselves inside that library's
-private scratch directory; elsewhere they run directly.
+(`.github/workflows/ci.yml`) runs both on Linux. On a managed bots host, both
+re-run themselves inside a private scratch directory (`private-scratch`);
+elsewhere they run directly.
 
 ## Tiers
 

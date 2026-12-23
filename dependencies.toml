@@ -2,8 +2,41 @@ version = 1
 repo = "lean-global-cache"
 requires = ["substrate"]
 
-[python]
-packages = { lean_global_cache = "lean_global_cache" }
+[install]
+lib-dirs = { tags = "lean_global_cache" }
 
 [tests]
 integration = []
+
+[[runtime.declaration]]
+point = "substrate.config_tree"
+name = "lean-tag-prompts"
+
+[runtime.declaration.data]
+source = "tags/prompts"
+layout = { kind = "flat", pattern = "*.txt" }
+destination = { base = "data", path = "tag-prompts", env = "DEVBOT_TAG_PROMPTS_DIR" }
+required = ["lean.txt"]
+required_by = ["lean-global-cache"]
+
+[[runtime.declaration]]
+point = "substrate.config_tree"
+name = "lean-tag-setup"
+
+[runtime.declaration.data]
+source = "tags/setup"
+layout = { kind = "flat", pattern = "*.sh", mode = 0o755 }
+destination = { base = "data", path = "tag-setup", env = "DEVBOT_TAG_SETUP_DIR" }
+required = ["lean.sh"]
+required_by = ["lean-global-cache"]
+
+[[runtime.declaration]]
+point = "substrate.config_tree"
+name = "lean-tag-teardown"
+
+[runtime.declaration.data]
+source = "tags/teardown"
+layout = { kind = "flat", pattern = "*.sh", mode = 0o755 }
+destination = { base = "data", path = "tag-teardown", env = "DEVBOT_TAG_TEARDOWN_DIR" }
+required = ["lean.sh"]
+required_by = ["lean-global-cache"]

@@ -1570,12 +1570,12 @@ run_on_subprojects() { # args: dir cmd_fn
   # cmd_seed_build -> seed-build, matching the CLI subcommand name (not the
   # internal function name) in what gets logged.
   local verb="${fn#cmd_}"; verb="${verb//_/-}"
-  while IFS= read -r p; do
+  while IFS= read -r p <&3; do
     found=1
     log "$verb: $p"
-    ( "$fn" "$p" ); one=$?
+    ( "$fn" "$p" 3<&- ); one=$?
     [[ "$one" -eq 0 ]] || { rc="$one"; log "$verb failed for $p (exit $one)"; }
-  done < <(find_lake_projects "$dir")
+  done 3< <(find_lake_projects "$dir")
   [[ "$found" -eq 1 ]] || return 2
   return "$rc"
 }

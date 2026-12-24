@@ -1990,10 +1990,12 @@ check "install --force replaces a sealed tree" "0:NEW" "$rc:$(cat "$SPK/mathlib/
 check "install --force leaves no scratch" "0" \
   "$(find "$TMP/cache/lakes/v4-61-0" -maxdepth 1 -name '.packages.*' | wc -l | tr -d ' ')"
 check "replacement tree is sealed" "" "$(find "$SPK" -perm -0200 -print -quit)"
-chmod u+w "$SPK/mathlib/.git"; git -C "$SPK/mathlib" config --unset core.fileMode; chmod u-w "$SPK/mathlib/.git"
+chmod u+w "$SPK/mathlib/.git" "$SPK/mathlib/.git/config"
+git -C "$SPK/mathlib" config --unset core.fileMode
+chmod u-w "$SPK/mathlib/.git" "$SPK/mathlib/.git/config"
 "$CLI" fix-filemode >/dev/null 2>&1
 check "fix-filemode works on a sealed repo" "false" "$(git -C "$SPK/mathlib" config --get core.fileMode)"
-check "fix-filemode leaves the repo sealed" "" "$(find "$SPK/mathlib/.git" -maxdepth 0 -perm -0200 -print)"
+check "fix-filemode leaves the repo sealed" "" "$(find "$SPK/mathlib/.git" "$SPK/mathlib/.git/config" -maxdepth 0 -perm -0200 -print)"
 chmod -R u+w "$SPK/mathlib/.lake"
 "$CLI" fix-perms 4.61.0 >/dev/null 2>&1
 check "fix-perms re-seals a version" "" "$(find "$SPK" -perm -0200 -print -quit)"

@@ -940,15 +940,17 @@ normalize_version_dir() { # arg: $LAKES/<slug>
 # Tell each cached package repo to ignore file-mode (exec-bit) differences.
 # Sealing rewrites permissions, which flips the exec bit on tracked files;
 # without this every `lake build` warns that each dependency "has local
-# changes". Works on sealed trees by reopening each .git dir briefly.
+# changes". Works on sealed trees by reopening each .git dir and config briefly.
 ignore_filemode() { # arg: packages dir
-  local dir="$1" repo sealed
+  local dir="$1" repo sealed config_sealed
   [[ -d "$dir" ]] || return 0
   for repo in "$dir"/*/; do
     [[ -d "$repo/.git" ]] || continue
-    sealed=0
-    [[ -w "$repo/.git" ]] || { sealed=1; chmod u+w "$repo/.git"; }
+    sealed=0; config_sealed=0
+    [[ -n "$(find "$repo/.git" -maxdepth 0 -perm -0200 -print)" ]] || { sealed=1; chmod u+w "$repo/.git"; }
+    [[ -n "$(find "$repo/.git/config" -maxdepth 0 -perm -0200 -print)" ]] || { config_sealed=1; chmod u+w "$repo/.git/config"; }
     git -C "$repo" config core.fileMode false
+    [[ "$config_sealed" -eq 0 ]] || chmod u-w "$repo/.git/config"
     [[ "$sealed" -eq 0 ]] || chmod u-w "$repo/.git"
   done
 }

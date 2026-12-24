@@ -34,7 +34,9 @@ asks. Install for the user only, never system-wide:
 
 Do not run the scripts in `admin/`, `sudo`, or anything that edits `/etc`. On a
 shared host an administrator sets those up, and `lean-cache` itself switches to
-the cache owner through the sudo rule they installed.
+the cache owner with sudo. If that fails with `a password is required`, ask the
+user to run the same `lean-cache` command in their own terminal, and do not
+propose adding a sudo rule.
 
 ## Normal use
 

@@ -48,8 +48,10 @@ read that list before running it.
 Read this when granting sudo access or changing code that runs as the owner. The
 privileged identity is the cache `OWNER`; the CLI never asks to run as root.
 
-`require_owner` re-execs the installed `BIN` with `sudo -n -u "$OWNER"` for these
-commands, and returns at once when the caller is already `OWNER`:
+`require_owner` re-execs the installed `BIN` with `sudo -u "$OWNER"` for these
+commands. It adds `-n` unless stdin is a terminal, so where sudo needs a password it
+asks a person for it and fails at once for an agent or script. When the caller is
+already `OWNER` it only changes directory to `/`:
 
 | Command | Work done as `OWNER` |
 |---|---|
@@ -60,9 +62,9 @@ commands, and returns at once when the caller is already `OWNER`:
 | `fix-perms` | re-seal package trees |
 
 Other commands run as the caller, and `use` runs `install` when the version is
-missing. `admin/install-sudoers.sh` gives members of `GROUP` passwordless access
-to all five commands. `admin/setup-standalone.sh` gives **every local user**
-`install` (including `--force`), `uninstall` and `fix-filemode`.
+missing. An `install` of a version that is already present returns before it needs
+`OWNER`, unless `--force` is given. The host's sudo policy decides who may act as
+`OWNER`; this repository installs no sudo rule.
 
 **Required invariant:** a caller's `PATH`, environment, version argument or
 writable log path must not select code that runs as `OWNER`. This holds only if
@@ -74,8 +76,8 @@ administrators are inside the trust boundary; consuming projects are outside it.
 
 Controls and their limits:
 
-- **Environment.** Both sudoers rules pin the executable and set `env_reset` and
-  `secure_path`. The script uses `#!/bin/bash`, resets `PATH` when `SUDO_USER`
+- **Environment.** The host's sudo policy must set `env_reset` and `secure_path`.
+  The script uses `#!/bin/bash`, resets `PATH` when `SUDO_USER`
   is set, and prepends `$ELAN_HOME/bin`. The re-exec changes directory to `/` and
   passes arguments but no environment overrides.
 - **The `PATH` reset is not sufficient alone.** The script sources the config and
@@ -123,8 +125,9 @@ error.
 ## Version normalization
 
 `normalize_version` strips the toolchain prefix and `v`, expands `major.minor` to
-`major.minor.0`, and rejects anything that is not then `X.Y.Z[-suffix]`. That
-rejection is what makes the wildcard in the sudoers rules safe. It sets:
+`major.minor.0`, and rejects anything that is not then `X.Y.Z[-suffix]`. So a
+version argument cannot carry a path or an option into a command run as `OWNER`.
+It sets:
 
 | Global | Example | Used for |
 |---|---|---|

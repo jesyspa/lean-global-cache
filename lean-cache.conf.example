@@ -16,7 +16,7 @@
 OWNER=leancache                                # the account that writes the cache
 GROUP=lean                                     # the users who read it
 ROOT=/opt/lean-global-cache/data               # cache tree: lakes/, elan/, log/
-BIN=/opt/lean-global-cache/bin/lean-cache      # where deploy.sh installs the CLI; the sudo rule names it
+BIN=/opt/lean-global-cache/bin/lean-cache      # where deploy.sh installs the CLI; sudo runs it from here
 
 # Toolchain store (ELAN_HOME) that the cache installs Lean into. It defaults to
 # $ROOT/elan when ROOT is set here or in LEAN_CACHE_ROOT, and otherwise to the

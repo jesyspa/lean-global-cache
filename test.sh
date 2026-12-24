@@ -467,7 +467,7 @@ check "refresh of uninstalled ver no overlay" "" "$(live_slug "$U")"
 rc=0; out="$(CLAUDE_BASH_MODE=foreground "$CLI" use "$U" 2>&1)" && rc=0 || rc=$?
 check "foreground use of uninstalled ver bails, code 75" "75" "$rc"
 check "foreground use bail names the install command"    "yes" \
-  "$(printf '%s' "$out" | grep -q "install v4.99.0" && echo yes || echo no)"
+  "$(grep -q "install v4.99.0" <<<"$out" && echo yes || echo no)"
 check "foreground use bail installed nothing"            "" "$(live_slug "$U")"
 # (force-wait and slot-held override the bail — exercised with stubs in the
 # install section, where the auto-install can run offline.)
@@ -690,7 +690,7 @@ out="$(PATH="$ELANSTUB:$PATH" ELAN_STATE_FILE="$ELAN_STATE" "$CLI" uninstall 4.7
 check "uninstall removes the lake cache"      "no"  "$(has_dir "$TMP/cache/lakes/$USLUG")"
 check "uninstall removes the toolchain"       "no"  "$(grep -qxF "$UTC" "$ELAN_STATE" && echo yes || echo no)"
 check "uninstall warns pinning projects break" "yes" \
-  "$(printf '%s' "$out" | grep -qi 'no longer build' && echo yes || echo no)"
+  "$(grep -qi 'no longer build' <<<"$out" && echo yes || echo no)"
 
 mkdir -p "$TMP/cache/lakes/$USLUG/packages/mathlib"
 printf '%s\n' "$UTC" > "$ELAN_STATE"
@@ -712,7 +712,7 @@ check "half-state re-run removes the lingering toolchain" "no" \
 # (c) A further re-run, with nothing left to remove, is a clean no-op.
 out="$(PATH="$ELANSTUB:$PATH" ELAN_STATE_FILE="$ELAN_STATE" "$CLI" uninstall 4.77.0 2>&1)"
 check "no-op re-run reports nothing to do" "yes" \
-  "$(printf '%s' "$out" | grep -qi 'nothing to do' && echo yes || echo no)"
+  "$(grep -qi 'nothing to do' <<<"$out" && echo yes || echo no)"
 
 # (d) uninstall skips elan's default toolchain (removing it would break elan),
 # with a clear note, but still removes the lake cache.
@@ -724,7 +724,7 @@ check "uninstall skips the elan default toolchain" "yes" \
   "$(grep -qxF "$DTC (default)" "$ELAN_STATE" && echo yes || echo no)"
 check "uninstall still removes the lake cache for the default" "no" "$(has_dir "$TMP/cache/lakes/$DSLUG")"
 check "uninstall notes the default-toolchain skip" "yes" \
-  "$(printf '%s' "$out" | grep -qi 'default' && echo yes || echo no)"
+  "$(grep -qi 'default' <<<"$out" && echo yes || echo no)"
 
 echo "== set-default-toolchain (hermetic) =="
 # Sets the shared elan default, but only for an already-installed toolchain —
@@ -736,13 +736,13 @@ printf '%s\n' "$STC" > "$ELAN_STATE"
 rc=0; out="$(PATH="$ELANSTUB:$PATH" ELAN_STATE_FILE="$ELAN_STATE" "$CLI" set-default-toolchain 4.79.0 2>&1)" || rc=$?
 check "set-default of installed ver exits 0"   "0" "$rc"
 check "set-default confirms the new default"   "yes" \
-  "$(printf '%s' "$out" | grep -qi 'default toolchain set to' && echo yes || echo no)"
+  "$(grep -qi 'default toolchain set to' <<<"$out" && echo yes || echo no)"
 # (b) not installed -> hard-fails, tells the user to install first, calls no elan.
 printf '%s\n' "$STC" > "$ELAN_STATE"    # 4.80.0 absent from state
 rc=0; out="$(PATH="$ELANSTUB:$PATH" ELAN_STATE_FILE="$ELAN_STATE" "$CLI" set-default-toolchain 4.80.0 2>&1)" || rc=$?
 check "set-default of uninstalled ver fails"   "1" "$rc"
 check "set-default names the install remedy"   "yes" \
-  "$(printf '%s' "$out" | grep -qi 'not installed' && echo yes || echo no)"
+  "$(grep -qi 'not installed' <<<"$out" && echo yes || echo no)"
 }
 
 group_install() {
@@ -791,7 +791,7 @@ out="$(PATH="$ISTUB:$PATH" LEAN_CACHE_BUILD_LOCK_DIR="$TMP" \
 check "install completes despite a contended slot" "0" "$rc"
 check "install ran the replay build"               "1" "$(grep -c '^lake build Mathlib' "$TMP/i.log" 2>/dev/null)"
 check "install acquires a build slot (degrades under contention)" "yes" \
-  "$(printf '%s' "$out" | grep -q 'proceeding unserialized' && echo yes || echo no)"
+  "$(grep -q 'proceeding unserialized' <<<"$out" && echo yes || echo no)"
 check "install published the version"              "yes" "$(has_dir "$TMP/cache/lakes/v4-55-0/packages")"
 
 # (b) A nested install riding a parent's slot (LEAN_CACHE_BUILD_SLOT_HELD) takes
@@ -803,7 +803,7 @@ out="$(PATH="$ISTUB:$PATH" LEAN_CACHE_BUILD_LOCK_DIR="$TMP" LEAN_CACHE_BUILD_SLO
        LAKE_LOG="$TMP/i.log" "$CLI" install 4.56.0 2>&1)"; rc=$?
 check "slot-held install completes"                "0" "$rc"
 check "slot-held install acquires no new slot"     "no" \
-  "$(printf '%s' "$out" | grep -q 'build slot' && echo yes || echo no)"
+  "$(grep -q 'build slot' <<<"$out" && echo yes || echo no)"
 flock -u 200; exec 200>&-
 
 # (c) A --force rebuild swaps the freshly built tree into an already-populated
@@ -817,6 +817,30 @@ check "force rebuild replaced the packages tree"  "NEW" \
   "$(cat "$TMP/cache/lakes/v4-55-0/packages/mathlib/.lake/build/lib/M.olean" 2>/dev/null)"
 check "force rebuild left no scratch dirs"        "0" \
   "$(find "$TMP/cache/lakes/v4-55-0" -maxdepth 1 -name '.packages.*' 2>/dev/null | wc -l)"
+
+# OWNER may be started in a directory it cannot enter, such as a caller's home.
+mkdir "$TMP/locked"
+rc=0; ( cd "$TMP/locked" && chmod 000 . && PATH="$ISTUB:$PATH" \
+  LEAN_CACHE_BUILD_LOCK_DIR="$TMP" "$CLI" install 4.59.0 ) >/dev/null 2>&1 || rc=$?
+chmod 700 "$TMP/locked"
+check "install works from an inaccessible directory" "0" "$rc"
+
+# Another user's install lets sudo ask for a password only on a terminal.
+SUDOSTUB="$TMP/sudostub"; mkdir -p "$SUDOSTUB"
+printf '#!/bin/sh\necho "$*" >> "%s"\n' "$TMP/sudo.log" > "$SUDOSTUB/sudo"
+chmod +x "$SUDOSTUB/sudo"
+as_other() { PATH="$SUDOSTUB:$PATH" LEAN_CACHE_OWNER=other-user "$@" >/dev/null 2>&1; }
+: > "$TMP/sudo.log"
+as_other "$CLI" install 4.60.0 </dev/null
+check "install without a terminal forbids a sudo prompt" \
+  "-n -u other-user $CLI install 4.60.0" "$(cat "$TMP/sudo.log")"
+: > "$TMP/sudo.log"
+as_other python3 -c 'import pty, sys; pty.spawn(sys.argv[1:])' "$CLI" install 4.60.0 </dev/null
+check "install on a terminal allows a sudo prompt" \
+  "-u other-user $CLI install 4.60.0" "$(cat "$TMP/sudo.log")"
+: > "$TMP/sudo.log"
+as_other "$CLI" install 4.55.0 </dev/null
+check "installing a present version needs no sudo" "" "$(cat "$TMP/sudo.log")"
 
 # A rev that is also a mathlib4 branch is refused before lake runs mathlib's
 # lakefile as OWNER: Lake could resolve the branch instead of the tag.
@@ -880,11 +904,11 @@ slots_cli() { LEAN_CACHE_BUILD_LOCK_DIR="$SLOTS_DIR" LEAN_CACHE_BUILD_SLOTS=2 "$
 out="$(slots_cli)"; rc=$?
 check "slots exits 0 with no locks yet"      "0" "$rc"
 check "slots reports the configured count"   "yes" \
-  "$(printf '%s' "$out" | grep -q '^build slots: 2 configured' && echo yes || echo no)"
+  "$(grep -q '^build slots: 2 configured' <<<"$out" && echo yes || echo no)"
 check "slots reports slot 0 free"            "yes" \
-  "$(printf '%s' "$out" | grep -qE '^  slot 0: free' && echo yes || echo no)"
+  "$(grep -qE '^  slot 0: free' <<<"$out" && echo yes || echo no)"
 check "slots reports slot 1 free"            "yes" \
-  "$(printf '%s' "$out" | grep -qE '^  slot 1: free' && echo yes || echo no)"
+  "$(grep -qE '^  slot 1: free' <<<"$out" && echo yes || echo no)"
 
 # Hold slot 0 on a dedicated fd of this shell, then assert the probe sees it held.
 exec 200>"$SLOTS_DIR/lean-cache-build-slot.0.lock"
@@ -892,20 +916,20 @@ flock -x 200
 out="$(slots_cli)"; rc=$?
 check "slots exits 0 even with a held slot"  "0" "$rc"
 check "slots sees the held slot"             "yes" \
-  "$(printf '%s' "$out" | grep -qE '^  slot 0: held' && echo yes || echo no)"
+  "$(grep -qE '^  slot 0: held' <<<"$out" && echo yes || echo no)"
 check "slots leaves the other slot free"     "yes" \
-  "$(printf '%s' "$out" | grep -qE '^  slot 1: free' && echo yes || echo no)"
+  "$(grep -qE '^  slot 1: free' <<<"$out" && echo yes || echo no)"
 # The probe must release immediately (never leave the fd held past the
 # command): a second run sees the same real holder still holding it, not a
 # lock our own probe accidentally released or left held.
 out2="$(slots_cli)"
 check "slots probe doesn't disturb the real holder's lock" "yes" \
-  "$(printf '%s' "$out2" | grep -qE '^  slot 0: held' && echo yes || echo no)"
+  "$(grep -qE '^  slot 0: held' <<<"$out2" && echo yes || echo no)"
 flock -u 200; exec 200>&-
 
 out="$(slots_cli)"
 check "slots sees the slot free again after release" "yes" \
-  "$(printf '%s' "$out" | grep -qE '^  slot 0: free' && echo yes || echo no)"
+  "$(grep -qE '^  slot 0: free' <<<"$out" && echo yes || echo no)"
 
 # fs.protected_regular hardening: with the sysctl >=1, an O_CREAT open of a lock
 # file another user already created (in sticky world-writable /tmp) fails EACCES
@@ -918,22 +942,22 @@ prelock="$SLOTS_DIR/lean-cache-build-slot.0.lock"
 : > "$prelock"                 # exists before the CLI ever opens it
 out="$(slots_cli)"
 check "pre-existing lock probes free (opened without O_CREAT)" "yes" \
-  "$(printf '%s' "$out" | grep -qE '^  slot 0: free' && echo yes || echo no)"
+  "$(grep -qE '^  slot 0: free' <<<"$out" && echo yes || echo no)"
 
 exec 7<"$prelock"; flock -x 7; frc=$?
 check "flock -x acquires LOCK_EX on a read-only fd"  "0" "$frc"
 out="$(slots_cli)"
 check "read-only-fd holder probes as held"           "yes" \
-  "$(printf '%s' "$out" | grep -qE '^  slot 0: held' && echo yes || echo no)"
+  "$(grep -qE '^  slot 0: held' <<<"$out" && echo yes || echo no)"
 flock -u 7; exec 7<&-
 out="$(slots_cli)"
 check "released read-only-fd lock probes free again"  "yes" \
-  "$(printf '%s' "$out" | grep -qE '^  slot 0: free' && echo yes || echo no)"
+  "$(grep -qE '^  slot 0: free' <<<"$out" && echo yes || echo no)"
 rm -f "$prelock"
 
 out="$(LEAN_CACHE_BUILD_LOCK_DIR="$SLOTS_DIR" LEAN_CACHE_BUILD_SLOTS=0 "$CLI" slots 2>&1)"; rc=$?
 check "SLOTS=0 reports serialization disabled" "yes" \
-  "$(printf '%s' "$out" | grep -q 'disabled' && echo yes || echo no)"
+  "$(grep -q 'disabled' <<<"$out" && echo yes || echo no)"
 check "SLOTS=0 slots exits 0"                   "0" "$rc"
 }
 
@@ -971,9 +995,9 @@ NFPATH="$BSD:$NFPATH"
 out="$(PATH="$NFPATH" "$CLI" slots 2>&1)"; rc=$?
 check "slots exits 0 with no flock on PATH"        "0"   "$rc"
 check "slots reports serialization unavailable"    "yes" \
-  "$(printf '%s' "$out" | grep -q 'serialization unavailable' && echo yes || echo no)"
+  "$(grep -q 'serialization unavailable' <<<"$out" && echo yes || echo no)"
 check "slots warns flock is missing"               "yes" \
-  "$(printf '%s' "$out" | grep -q 'flock(1) not found' && echo yes || echo no)"
+  "$(grep -q 'flock(1) not found' <<<"$out" && echo yes || echo no)"
 
 # acquire_build_slot: runs the build unserialized, same as SLOTS=0 — a speed
 # note, not a safety warning.
@@ -982,8 +1006,8 @@ CB="$TMP/nfcold"; new_lake_project "$CB" v4.30.0 C 'def c := 1'
 out="$(PATH="$STUB:$NFPATH" LEAN_CACHE_FORCE_WAIT=1 "$CLI" build "$CB" 2>&1)"; rc=$?
 check "build succeeds with no flock on PATH"        "0"   "$rc"
 check "build warns flock missing and runs unserialized" "yes" \
-  "$(printf '%s' "$out" | grep -q 'flock(1) not found' \
-      && printf '%s' "$out" | grep -q 'unserialized' && echo yes || echo no)"
+  "$(grep -q 'flock(1) not found' <<<"$out" \
+      && grep -q 'unserialized' <<<"$out" && echo yes || echo no)"
 
 # install: the portable directory mutex guards the version without flock.
 ISTUB="$TMP/istub"; mkdir -p "$ISTUB"
@@ -1006,7 +1030,7 @@ out="$(PATH="$ISTUB:$NFPATH" "$CLI" install 4.55.0 2>&1)"; rc=$?
 check "install succeeds with no flock on PATH"      "0"   "$rc"
 check "install published the version"               "yes" "$(has_dir "$TMP/cache/lakes/v4-55-0/packages")"
 check "install used the portable mutex"    "yes" \
-  "$(printf '%s' "$out" | grep -q 'directory mutex' && echo yes || echo no)"
+  "$(grep -q 'directory mutex' <<<"$out" && echo yes || echo no)"
 check "install released the portable mutex" "no" "$(has_dir "$LEAN_CACHE_ROOT/lakes/.v4-55-0.lock.d")"
 mkdir "$LEAN_CACHE_ROOT/lakes/.v4-55-0.lock.d"
 rc=0; PATH="$ISTUB:$NFPATH" "$CLI" uninstall 4.55.0 >/dev/null 2>&1 || rc=$?
@@ -1023,7 +1047,7 @@ out="$(PATH="$STUB:$NFPATH" "$CLI" publish-build "$P" 2>&1)"; rc=$?
 check "publish-build succeeds with no flock on PATH"  "0"   "$rc"
 check "publish-build still stores the build"          "yes" "$(haspub "$c")"
 check "publish-build used the portable mutex" "yes" \
-  "$(printf '%s' "$out" | grep -q 'directory mutex' && echo yes || echo no)"
+  "$(grep -q 'directory mutex' <<<"$out" && echo yes || echo no)"
 check "publish released the portable mutex" "no" "$(has_dir "$LEAN_CACHE_BUILDS/.store.lock.d")"
 mkdir "$LEAN_CACHE_BUILDS/.store.lock.d"
 rc=0; PATH="$NFPATH" "$CLI" seed-build "$P" >/dev/null 2>&1 || rc=$?
@@ -1219,9 +1243,9 @@ echo "== commit reminder (hermetic) =="
 # commit-hint: reminds on a *.lean commit, silent when no *.lean changed.
 printf 'def a := 4\n' > "$P/Proj/A.lean"; gitq "$P" add Proj/A.lean; gitq "$P" commit -qm edit2
 check "commit-hint does not promise automatic publication" "no" \
-  "$("$CLI" commit-hint "$P" 2>&1 | grep -q 'automatically' && echo yes || echo no)"
+  "$(grep -q 'automatically' <<<"$("$CLI" commit-hint "$P" 2>&1)" && echo yes || echo no)"
 check "commit-hint reminds on .lean commit"       "yes" \
-  "$("$CLI" commit-hint "$P" 2>&1 | grep -q 'publish-build' && echo yes || echo no)"
+  "$(grep -q 'publish-build' <<<"$("$CLI" commit-hint "$P" 2>&1)" && echo yes || echo no)"
 printf 'y\n' >> "$P/README.md"; gitq "$P" add README.md; gitq "$P" commit -qm doc3
 check "commit-hint silent on non-.lean commit"    "" "$("$CLI" commit-hint "$P" 2>&1)"
 rc=0; "$CLI" commit-hint "$P" >/dev/null 2>&1 || rc=$?
@@ -1249,7 +1273,7 @@ rm -rf "$P/.lake/build"; mkdir -p "$P/.lake/build/lib/lean/Proj"; printf 'OLE10'
 rc=0; out="$(PATH="$STUB:$PATH" "$CLI" publish-build "$P" 2>&1)" || rc=$?
 check "dirty-tree publish is refused"           "yes" "$([[ "$rc" -ne 0 ]] && echo yes || echo no)"
 check "dirty-tree publish says why"             "yes" \
-  "$(printf '%s' "$out" | grep -q 'dirty tree' && echo yes || echo no)"
+  "$(grep -q 'dirty tree' <<<"$out" && echo yes || echo no)"
 check "dirty-tree publish stores nothing"       "no" "$(haspub "$c7")"
 rm -f "$P/Stray.lean"
 
@@ -1390,14 +1414,14 @@ flock -x 200
 out="$(PATH="$STUB:$PATH" LEAN_CACHE_FORCE_WAIT=1 LEAN_CACHE_BUILD_SLOTS=1 LEAN_CACHE_BUILD_WAIT=0 "$CLI" build "$CB" 2>&1)"; rc=$?
 check "contended slot degrades, build still runs" "0" "$rc"
 check "contended slot says so"                  "yes" \
-  "$(printf '%s' "$out" | grep -q 'proceeding unserialized' && echo yes || echo no)"
+  "$(grep -q 'proceeding unserialized' <<<"$out" && echo yes || echo no)"
 flock -u 200; exec 200>&-
 
 # LEAN_CACHE_BUILD_SLOTS=0 disables serialization entirely (no slot chatter).
 out="$(PATH="$STUB:$PATH" LEAN_CACHE_FORCE_WAIT=1 LEAN_CACHE_BUILD_SLOTS=0 "$CLI" build "$CB" 2>&1)"; rc=$?
 check "SLOTS=0 disables serialization"          "0" "$rc"
 check "SLOTS=0 emits no slot messages"          "no" \
-  "$(printf '%s' "$out" | grep -q 'build slot' && echo yes || echo no)"
+  "$(grep -q 'build slot' <<<"$out" && echo yes || echo no)"
 }
 
 group_policy() {
@@ -1416,7 +1440,7 @@ out="$(PATH="$STUB:$PATH" CLAUDE_BASH_MODE=foreground LAKE_LOG="$TMP/pol.log" "$
 check "warm build runs (foreground)"            "1" "$(grep -c '^lake build' "$TMP/pol.log" 2>/dev/null)"
 check "warm build exits 0"                      "0" "$rc"
 check "warm build takes no slot"                "no" \
-  "$(printf '%s' "$out" | grep -q 'build slot' && echo yes || echo no)"
+  "$(grep -q 'build slot' <<<"$out" && echo yes || echo no)"
 
 # (b) Cold build in a bounded foreground call bails: it does NOT build, and exits
 # the distinct bail code.
@@ -1481,7 +1505,7 @@ out="$(PATH="$STUB:$PATH" CLAUDE_BASH_MODE=foreground LEAN_CACHE_BUILD_SLOT_HELD
 check "slot-held cold build runs (no bail)"      "1" "$(grep -c '^lake build' "$TMP/pol.log" 2>/dev/null)"
 check "slot-held cold build exits 0"             "0" "$rc"
 check "slot-held build acquires no new slot"     "no" \
-  "$(printf '%s' "$out" | grep -q 'build slot' && echo yes || echo no)"
+  "$(grep -q 'build slot' <<<"$out" && echo yes || echo no)"
 
 # (g) A stored warm build matching HEAD classifies as warm even with an empty
 # .lake/build on disk (a freshly seedable worktree), so it does not bail.
@@ -1531,7 +1555,7 @@ out="$( cd "$CP" && PATH="$SHIMDIR:$STUB:$PATH" CLAUDE_BASH_MODE=foreground \
 check "shim cold foreground build bails, code 75" "75" "$rc"
 check "shim cold bail ran no real build"          "0" "$(grep -c '^lake build' "$TMP/shim.log" 2>/dev/null)"
 check "shim cold bail names 'lake build' to re-run" "yes" \
-  "$(printf '%s' "$out" | grep -q 'lake build' && echo yes || echo no)"
+  "$(grep -q 'lake build' <<<"$out" && echo yes || echo no)"
 }
 
 group_selfheal() {
@@ -1561,7 +1585,7 @@ out="$(PATH="$STUB:$PATH" LAKE_LOG="$TMP/b.log" "$CLI" build "$OV" 2>&1)"; rc=$?
 check "healthy overlay: build ran lake"           "1" "$(grep -c '^lake build' "$TMP/b.log" 2>/dev/null)"
 check "healthy overlay: build exits 0"            "0" "$rc"
 check "healthy overlay: no repair message"        "no" \
-  "$(printf '%s' "$out" | grep -qi 'repairing' && echo yes || echo no)"
+  "$(grep -qi 'repairing' <<<"$out" && echo yes || echo no)"
 check "healthy overlay: mathlib link unchanged"   "$mathlib_target" "$(readlink "$OV/.lake/packages/mathlib")"
 check "healthy overlay: build/lib olean intact"   "OLEAN-O" "$(cat "$OV/.lake/build/lib/lean/Proj/O.olean" 2>/dev/null)"
 check "healthy overlay: build/ir intact"          "IR-O" "$(cat "$OV/.lake/build/ir/Proj/O.c" 2>/dev/null)"
@@ -1573,7 +1597,7 @@ ln -sfn "$TMP/cache/lakes/v9-2-0/packages/nonexistent" "$OV/.lake/packages/mathl
 : > "$TMP/b.log"
 out="$(PATH="$STUB:$PATH" LAKE_LOG="$TMP/b.log" "$CLI" build "$OV" 2>&1)"; rc=$?
 check "dangling overlay: repair message shown"    "yes" \
-  "$(printf '%s' "$out" | grep -qi 'repairing' && echo yes || echo no)"
+  "$(grep -qi 'repairing' <<<"$out" && echo yes || echo no)"
 check "dangling overlay: mathlib re-linked"        "$mathlib_target" "$(readlink "$OV/.lake/packages/mathlib")"
 check "dangling overlay: mathlib resolves"         "yes" "$([[ -e "$OV/.lake/packages/mathlib" ]] && echo yes || echo no)"
 check "dangling overlay: build still ran lake"     "1" "$(grep -c '^lake build' "$TMP/b.log" 2>/dev/null)"

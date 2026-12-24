@@ -7,7 +7,7 @@
 # the first time it is needed, and `lean-cache list` reports what a host holds.
 # All cache files end up OWNER-owned and not group-writable.
 #
-# One-time root setup (ownership migration + sudoers) lives in admin/ and is
+# One-time root setup (config + ownership migration) lives in admin/ and is
 # NOT run here — see admin/README.md. deploy.sh never needs root.
 set -euo pipefail
 

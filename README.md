@@ -122,15 +122,17 @@ writing to the shared tree, so setup instructions that run it still work.
 ## Shared host
 
 When several Unix users share one machine, a dedicated owner account holds
-the cache, and members of a group use it through a sudo rule that `lean-cache`
-invokes for them, so they never run sudo themselves.
+the cache, and members of a group read it. Commands that change the cache, such
+as `install`, switch to the owner with sudo, which asks for your password on a
+terminal if the host requires one. Without a terminal they fail instead of
+asking.
 [admin/README.md](admin/README.md) lists the one-time root steps.
 [`admin/setup-standalone.sh`](admin/setup-standalone.sh) sets up a fresh host
 in one run for every local user, and also installs an hourly self-update
 timer, so read it before you run it.
 [Security boundary on shared hosts](DESIGN.md#security-boundary-on-shared-hosts)
-lists what the sudo entry points trust. Shared hosts need git 2.46 or later,
-because `use` adds a wildcard `safe.directory` entry.
+lists what the commands that run as the owner trust. Shared hosts need git 2.46
+or later, because `use` adds a wildcard `safe.directory` entry.
 
 ## What `use` changes outside the project
 
@@ -172,8 +174,8 @@ because `use` adds a wildcard `safe.directory` entry.
 4. On a shared host, also remove `~/.elan` if it is a symlink into the
    cache, and remove the git entry with
    `git config --global --fixed-value --unset safe.directory '<ROOT>/lakes/*'`.
-   The administrator removes `/etc/sudoers.d/lean-cache` and
-   `/etc/lean-cache/lean-cache.conf`.
+   The administrator removes `/etc/lean-cache/lean-cache.conf`, and
+   `/etc/sudoers.d/lean-cache` if it exists.
 
 ## Commands
 

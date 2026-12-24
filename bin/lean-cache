@@ -4,7 +4,7 @@
 # The cache is single-writer: every file is owned by OWNER, and package trees
 # are read-only to everyone, OWNER included. Owner-only subcommands (install,
 # uninstall, fix-perms, ...) re-exec themselves as OWNER via sudo (see
-# admin/install-sudoers.sh); the rest run as the calling user.
+# require_owner); the rest run as the calling user.
 #
 # Layout it manages (paths under the configured cache root):
 #   <root>/lakes/<slug>/packages/     per-version package cache
@@ -56,8 +56,8 @@ ROOT="${LEAN_CACHE_ROOT:-${ROOT:-${XDG_DATA_HOME:-$HOME/.local/share}/lean-globa
 # otherwise re-run `id -un` (log_event, require_owner, register_safe_dirs, ...).
 ME="$(id -un)"
 
-# Under the sudoers rule this runs as OWNER on another user's behalf. sudo's
-# env_reset keeps the caller's PATH unless sudoers sets secure_path, so never
+# Under sudo this runs as OWNER on another user's behalf. sudo's env_reset
+# keeps the caller's PATH unless sudoers sets secure_path, so never
 # resolve commands through it there. (The shebang is absolute for the same
 # reason.)
 if [[ -n "${SUDO_USER:-}" ]]; then
@@ -109,7 +109,7 @@ BUILD_KEEP_DAYS="${LEAN_CACHE_BUILD_KEEP_DAYS:-${BUILD_KEEP_DAYS:-7}}"
 # not remove another's. `stats` reads it; nothing else depends on it.
 LOG_DIR="${LEAN_CACHE_LOG_DIR:-${LOG_DIR:-$ROOT/log}}"
 
-# Absolute path the sudoers rule pins; re-exec must use exactly this.
+# Absolute path of the installed CLI, which require_owner re-executes.
 INSTALLED_SELF="$BIN"
 # Path the installed hooks invoke to refresh the overlay.
 HOOK_BIN="$BIN"
@@ -888,20 +888,21 @@ run_build_policied() { # args: proj who [lake build args...]
   run_lake_build "$proj" "$who" "$@"
 }
 
-# Re-exec the current invocation as the cache owner. Used by mutating commands.
+# Continue as the cache owner from /, re-executing via sudo when the caller is
+# another user. sudo may ask for a password when stdin is a terminal; otherwise
+# it fails instead of asking. The caller's directory can be one that $OWNER
+# cannot enter, so callers of this function must use absolute paths afterwards.
 require_owner() {
   if [[ "$ME" != "$OWNER" ]]; then
     [[ -x "$INSTALLED_SELF" ]] \
       || die "must run as $OWNER and $INSTALLED_SELF is not installed"
     log "re-executing as $OWNER via sudo"
-    # sudo keeps the caller's CWD, but the caller often runs from their own
-    # home/project tree (mode 700) which $OWNER cannot enter — every CWD-relative
-    # `find`/`git` then fails ("Failed to change directory ... Permission
-    # denied"). Re-exec from a neutral, world-traversable directory; all work
-    # uses absolute paths under the cache root regardless.
-    cd / || true
-    exec sudo -n -u "$OWNER" "$INSTALLED_SELF" "$@"
+    local sudo_opts=(-n)
+    [[ -t 0 ]] && sudo_opts=()
+    cd /
+    exec sudo ${sudo_opts[@]+"${sudo_opts[@]}"} -u "$OWNER" "$INSTALLED_SELF" "$@"
   fi
+  cd /
 }
 
 # Seal a published package tree: read-only for everyone, OWNER included, and
@@ -1286,9 +1287,11 @@ _install_exit() {
 MATHLIB_URL="https://github.com/leanprover-community/mathlib4"
 
 # True when $1 names a tag in mathlib4 and no branch of the same name exists.
+# Exits when mathlib4's refs cannot be read.
 mathlib_rev_is_tag() { # arg: rev
   local refs
-  refs="$(git ls-remote --tags --heads "$MATHLIB_URL" "$1")" || return 1
+  refs="$(git ls-remote --tags --heads "$MATHLIB_URL" "$1")" \
+    || die "git ls-remote $MATHLIB_URL failed while checking $1"
   [[ $'\n'"$refs"$'\n' == *$'\t'"refs/tags/$1"$'\n'* ]] || return 1
   [[ $'\n'"$refs"$'\n' != *$'\t'"refs/heads/$1"$'\n'* ]]
 }
@@ -1306,15 +1309,14 @@ cmd_install() {
   normalize_version "$1"
   local force_arg=()
   [[ "$force" -eq 1 ]] && force_arg=(--force)
-  require_owner install ${force_arg[@]+"${force_arg[@]}"} "$1"
-
-  umask 022
   local dest pkgs; dest="$(dest_for "$SLUG")"; pkgs="$(packages_for "$SLUG")"
-
   if [[ -d "$pkgs" && "$force" -eq 0 ]]; then
     log "$TCVER already installed at $pkgs (nothing to do; pass --force to rebuild)"
     return 0
   fi
+  require_owner install ${force_arg[@]+"${force_arg[@]}"} "$1"
+
+  umask 022
   [[ "$force" -eq 1 && -d "$pkgs" ]] && log "$TCVER already installed; --force: rebuilding"
 
   # Event-log context for the EXIT trap below. Globals on purpose: the trap fires
@@ -1632,8 +1634,8 @@ cmd_use() {
   if [[ ! -d "$shared" ]]; then
     # On-demand provisioning: a standalone host installs no versions up front
     # (admin/setup-standalone.sh deliberately skips it), so the first `use` of a
-    # toolchain installs it. `install` re-execs as OWNER via the NOPASSWD
-    # sudoers rule, so this works for any caller. The hook path never reaches
+    # toolchain installs it. `install` re-execs as OWNER via sudo (see
+    # require_owner). The hook path never reaches
     # here (cmd_refresh returns early when the version is absent), so a checkout
     # can't trigger a multi-minute build. Set LEAN_CACHE_AUTO_INSTALL=0 to keep
     # the old hard-fail.

@@ -13,10 +13,7 @@
 #   6. Installs the lean-cache CLI and creates the cache tree (versions are
 #      installed on demand via `lean-cache install`, NOT provisioned here).
 #   7. Symlinks the CLI onto PATH.
-#   8. Installs a sudoers rule letting ANY local user run install/uninstall as
-#      the owner (so the cache stays single-writer / correctly-permissioned no
-#      matter who triggers it).
-#   9. Installs a systemd timer that fast-forwards + redeploys on a schedule.
+#   8. Installs a systemd timer that fast-forwards + redeploys on a schedule.
 #
 # Run:  sudo ./admin/setup-standalone.sh
 #
@@ -25,9 +22,9 @@
 #
 # Access model: the cache is world-readable (the CLI normalizes everything to
 # go=rX), so any user can `use`/`link`/build against it with no setup. Mutations
-# (install/uninstall) re-exec as $OWNER via the sudoers rule below — that
-# re-exec is what guarantees owner-owned, lottery-free permissions; it is NOT an
-# access gate. Hence no group and no per-user enrolment is needed.
+# (install/uninstall) re-exec as $OWNER via sudo, so only users whom the host's
+# sudo policy lets act as $OWNER can run them. This script grants nobody sudo
+# access.
 
 set -euo pipefail
 
@@ -37,7 +34,7 @@ PREFIX=/opt/lean-global-cache
 SRC="$PREFIX/src"                            # deployment clone (tracks origin/$BRANCH)
 ROOT="$PREFIX/data"                          # cache tree: lakes/, elan/
 BINDIR="$PREFIX/bin"
-BIN="$BINDIR/lean-cache"                     # pinned binary (sudoers + re-exec target)
+BIN="$BINDIR/lean-cache"                     # pinned binary (re-exec target)
 PATH_LINK=/usr/local/bin/lean-cache          # on-PATH symlink -> $BIN
 REPO_URL="https://github.com/jesyspa/lean-global-cache.git"
 BRANCH=main
@@ -112,26 +109,7 @@ if [[ "$(readlink -f "$PATH_LINK" 2>/dev/null || true)" != "$BIN" ]]; then
   ln -sfn "$BIN" "$PATH_LINK"
 fi
 
-# --- 8. sudoers (any local user may install/uninstall as the owner) ---------
-# The re-exec produces owner-owned, correctly-permissioned files regardless of
-# caller. lean-cache strictly validates the version arg (vX.Y.Z[-suffix]) before
-# acting, so the trailing wildcard cannot smuggle in extra behaviour.
-log "installing sudoers rule (any user may install/uninstall as $OWNER)"
-SUDO_TMP="$(mktemp)"
-trap 'rm -f "$SUDO_TMP"' EXIT
-cat > "$SUDO_TMP" <<EOF
-# Managed by lean-global-cache (admin/setup-standalone.sh).
-# Any local user may manage the shared Lean cache as its owner, $OWNER.
-# Run it with a clean environment and a fixed PATH: the CLI calls git, lake and
-# coreutils by name, and env_reset alone keeps the caller's PATH.
-Defaults!$BIN env_reset, secure_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-ALL ALL=($OWNER) NOPASSWD: $BIN install *, $BIN uninstall *, $BIN fix-filemode
-EOF
-visudo -cf "$SUDO_TMP" >/dev/null || { echo "sudoers syntax check failed" >&2; exit 1; }
-install -m 0440 -o root -g root "$SUDO_TMP" /etc/sudoers.d/lean-cache
-log "installed /etc/sudoers.d/lean-cache"
-
-# --- 9. autoupdate: updater script + systemd service + timer ----------------
+# --- 8. autoupdate: updater script + systemd service + timer ----------------
 log "installing autoupdate units"
 cat > "$PREFIX/autoupdate.sh" <<EOF
 #!/usr/bin/env bash
@@ -191,17 +169,19 @@ cat <<EOF
 
 ==> done.
 
-  owner       : $OWNER   (single writer; any user installs via sudo)
+  owner       : $OWNER   (single writer)
   clone       : $SRC   (tracks origin/$BRANCH)
   cache       : $ROOT
   CLI         : $BIN   (on PATH via $PATH_LINK)
   autoupdate  : systemd timer 'lean-cache-update.timer' ($UPDATE_ON_CALENDAR)
 
 Anyone can immediately: lean-cache use / link / publish-build (world-readable
-cache, no enrolment). install/uninstall re-exec as $OWNER via sudo, NOPASSWD.
+cache, no enrolment). install/uninstall re-exec as $OWNER via sudo, for users
+whom the sudo policy lets act as $OWNER.
 
 Notes:
-  * No Lean versions are pre-provisioned. Install on demand, e.g.:
+  * No Lean versions are pre-provisioned. Users with that sudo access install
+    them on demand, e.g.:
         lean-cache install v4.30.0
   * To run lean/lake interactively (outside 'lean-cache'), users add the shared
     toolchain to their shell rc:

@@ -112,7 +112,8 @@ new_cache() {
   TMP="$(mktemp -d)"; trap 'chmod -R u+w "$TMP" 2>/dev/null; rm -rf "$TMP"' EXIT
   export LEAN_CACHE_ROOT="$TMP/cache" LEAN_CACHE_BIN="$CLI" HOME="$TMP/home" \
          LEAN_CACHE_BUILDS="$TMP/builds" \
-         LEAN_CACHE_BUILD_LOCK_DIR="$TMP" LEAN_CACHE_LOCK_WAIT=0
+         LEAN_CACHE_BUILD_LOCK_DIR="$TMP" LEAN_CACHE_LOCK_WAIT=0 \
+         LEAN_CACHE_OWNER="$(id -un)"   # owner commands never reach sudo
   mkdir -p "$HOME"
   local slug
   for slug in v4-30-0 v4-31-0; do
@@ -636,8 +637,7 @@ new_cache
 echo "== fix-filemode (hermetic) =="
 # The cache normalizes permissions, which flips the exec bit on tracked files;
 # fix-filemode must set core.fileMode=false on each package repo so `git status`
-# stops reporting that as a change. OWNER defaults to the current user here, so
-# require_owner passes without sudo (OWNER pinned to the current user).
+# stops reporting that as a change.
 FM="$TMP/cache/lakes/v4-30-0/packages"
 for p in mathlib batteries; do
   gitc "$FM/$p" init -q
@@ -645,7 +645,7 @@ for p in mathlib batteries; do
   chmod +x "$FM/$p/f.txt"   # mimic the cache's normalized exec bit
 done
 check "exec bit shows as dirty before fix" " M f.txt" "$(gitc "$FM/mathlib" status --short)"
-LEAN_CACHE_OWNER="$(id -un)" "$CLI" fix-filemode >/dev/null 2>&1
+"$CLI" fix-filemode >/dev/null 2>&1
 check "fix-filemode silences mathlib mode diff"   "" "$(gitc "$FM/mathlib" status --short)"
 check "fix-filemode silences batteries mode diff" "" "$(gitc "$FM/batteries" status --short)"
 check "core.fileMode set to false" "false" "$(gitc "$FM/mathlib" config --get core.fileMode)"
@@ -680,7 +680,6 @@ EL
 chmod +x "$ELANSTUB/elan"
 ELAN_STATE="$TMP/elan-toolchains.txt"
 has_dir() { [[ -d "$1" ]] && echo yes || echo no; }
-export LEAN_CACHE_OWNER="$(id -un)"   # so require_owner passes without sudo
 
 # (a) A full-state uninstall removes both the lake cache and the toolchain, and
 # warns that project pins will stop building.
@@ -748,8 +747,6 @@ check "set-default names the install remedy"   "yes" \
 
 group_install() {
 new_cache
-# install calls require_owner; pin OWNER to the caller so it runs without sudo.
-export LEAN_CACHE_OWNER="$(id -un)"
 
 echo "== install: build slot (hermetic) =="
 # cmd_install's replay build (lake build Mathlib …) is a cold build and must take
@@ -989,7 +986,6 @@ check "build warns flock missing and runs unserialized" "yes" \
       && printf '%s' "$out" | grep -q 'unserialized' && echo yes || echo no)"
 
 # install: the portable directory mutex guards the version without flock.
-export LEAN_CACHE_OWNER="$(id -un)"
 ISTUB="$TMP/istub"; mkdir -p "$ISTUB"
 cat > "$ISTUB/elan" <<'EL'
 #!/usr/bin/env bash
@@ -1676,9 +1672,6 @@ check "stats: wholly-unknown event counted"          "yes" "$(seen "$sout" '^  f
 
 group_verify() {
 new_cache
-# verify compares every path against OWNER, which the host config pins to the
-# cache owner. Pin it to the caller so the hermetic tree reads as owned.
-export LEAN_CACHE_OWNER="$(id -un)"
 export LEAN_CACHE_LOG_DIR="$TMP/eventlog"
 evlog="$LEAN_CACHE_LOG_DIR/events.$(id -un).log"
 
@@ -1812,7 +1805,7 @@ check "drifted group-writable file -> verify FAIL" "1" "$rc"
 check "verify FAIL names fix-perms as the remedy"  "yes" \
   "$(grep -qi 'fix-perms' <<<"$out" && echo yes || echo no)"
 
-LEAN_CACHE_OWNER="$(id -un)" LEAN_CACHE_ROOT="$VROOT" "$CLI" fix-perms >/dev/null 2>&1
+LEAN_CACHE_ROOT="$VROOT" "$CLI" fix-perms >/dev/null 2>&1
 check "fix-perms cleared the group-writable bit" "no" \
   "$(find "$VROOT/lakes" -perm -0020 -print -quit | grep -q . && echo yes || echo no)"
 rc=0; out="$(run_verify 2>&1)" || rc=$?
@@ -1820,10 +1813,10 @@ check "verify green again after fix-perms"       "0" "$rc"
 
 # A single-version fix-perms targets just that version; an unknown version errors.
 chmod g+w "$fpfile"
-LEAN_CACHE_OWNER="$(id -un)" LEAN_CACHE_ROOT="$VROOT" "$CLI" fix-perms v9.1.0 >/dev/null 2>&1
+LEAN_CACHE_ROOT="$VROOT" "$CLI" fix-perms v9.1.0 >/dev/null 2>&1
 check "fix-perms <version> cleaned the named version" "no" \
   "$(find "$VROOT/lakes/v9-1-0" -perm -0020 -print -quit | grep -q . && echo yes || echo no)"
-rc=0; LEAN_CACHE_OWNER="$(id -un)" LEAN_CACHE_ROOT="$VROOT" "$CLI" fix-perms v9.9.9 >/dev/null 2>&1 || rc=$?
+rc=0; LEAN_CACHE_ROOT="$VROOT" "$CLI" fix-perms v9.9.9 >/dev/null 2>&1 || rc=$?
 check "fix-perms of an uninstalled version fails"    "1" "$rc"
 }
 
@@ -1946,7 +1939,6 @@ check "a project-local package directory is kept (cmd_use's real-directory check
 
 group_seal() {
 new_cache
-export LEAN_CACHE_OWNER="$(id -un)"
 echo "== sealed package trees (hermetic) =="
 # Installed packages are read-only for their owner too, so a consumer's Lake,
 # `lake exe cache get` or rm -rf through an overlay link cannot rewrite them.

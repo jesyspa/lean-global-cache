@@ -48,6 +48,9 @@ propose adding a sudo rule.
 - **New worktree:** `git worktree add ../wt-name <branch>`. The hooks link the
   packages in the new worktree. If they did not (check with `lean-cache status`),
   run `lean-cache use` there.
+- **Branch change:** the hooks refresh the links only if they are installed and
+  the branch's Lean release is already in the cache. If a hook or the release is
+  missing, check `lean-cache status` after the change and run `lean-cache use`.
 - **Build:** plain `lake build`, `lake env lean`, and the language server work
   as usual. `lake exe cache get` is not needed for shared packages; running it
   does no harm.
@@ -60,9 +63,15 @@ propose adding a sudo rule.
   build will not fit in a foreground call": re-run the printed command in the
   background or with a long timeout.
 - **Change the Mathlib or toolchain version:** edit `lakefile` and
-  `lean-toolchain`, then run `lean-cache unuse`, `lake update`, and
-  `lean-cache use --clean`. `lake update` needs writable packages, and
-  `--clean` replaces the copies it downloaded with links.
+  `lean-toolchain`, then run `lean-cache unuse`, `lake update`,
+  `lean-cache use` and `lean-cache status`. `lake update` needs writable
+  packages. `use` keeps the copies Lake downloaded. To share a package that
+  `status` marks as `project-local copy`, remove its directory only if it is
+  disposable, then run `use` again.
+  `lean-cache use --clean` deletes the whole `.lake/packages` directory,
+  including unshared packages and any edits in them, before linking. Run it only
+  if every local package there is disposable. `--clean` applies when the
+  directory itself is the target, not to subprojects found by a directory sweep.
 
 ## Rules
 
@@ -93,7 +102,9 @@ propose adding a sudo rule.
 ## Fallback
 
 `lean-cache unuse` removes the package links and lean-cache's git hooks from
-the repository and leaves `.lake/build` alone. The project then behaves like a
+the repository and leaves `.lake/build` alone. The hooks are shared by all
+worktrees of the repository, so sibling worktrees also stop refreshing on
+checkout; their links stay. The project then behaves like a
 stock Lake project: Lake clones its dependencies and `lake exe cache get`
 fetches Mathlib's oleans. When in doubt, fall back rather than repair the
 shared cache.

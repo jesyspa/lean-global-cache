@@ -254,7 +254,10 @@ otherwise from the first of `~/.config/lean-cache/lean-cache.conf`,
 - The cache holds one Mathlib per Lean release, at that release's tag. Each
   takes about 7.5 GB, and only `uninstall` removes one.
 - `lake update` needs writable dependencies, so run `lean-cache unuse` first
-  and `lean-cache use --clean` afterwards.
+  and `lean-cache use` afterwards. `use` keeps the copies Lake downloaded.
+  `lean-cache use --clean` deletes the whole `.lake/packages` directory,
+  including unshared packages and any edits in them, before linking. Run it
+  only if every local package there is disposable.
 - Concurrent builds in one worktree, or a checkout while a build runs there,
   can race with restoring a stored build. Give each agent its own worktree.
 

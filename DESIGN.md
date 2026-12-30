@@ -159,9 +159,11 @@ In the scratch project:
 2. `lake exe cache get`. A nonzero exit is tolerated, because Lake's post-update
    hook may have fetched everything already.
 3. Abort unless Mathlib oleans exist.
-4. `lake build Mathlib` (plus `widgetJsAll` when ProofWidgets is present).
-   `cache get` leaves outputs that Lake would otherwise try to write on a
-   consumer's first build, into a read-only tree. A failure here is fatal.
+4. `lake build Mathlib`, plus `widgetJsAll` when ProofWidgets is present and
+   `@importGraph/graph` when importGraph declares that target (`lake build
+   --no-build` exits 0 or 3 for it). Lake would otherwise try to write these
+   outputs, which `cache get` does not provide, into a read-only tree in a
+   consumer project. A failure here is fatal.
 5. `build_extra_package` for each extra package that has the tag.
 6. `ignore_filemode`, because sealing flips exec bits and Git would report local
    changes. Then `seal_packages`, then the move into place.

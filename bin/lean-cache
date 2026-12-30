@@ -1534,7 +1534,7 @@ cmd_install() {
 
   clear_install_scratch
 
-  # The install-time replay build (lake build Mathlib widgetJsAll) is a cold
+  # The install-time replay build (lake build of Mathlib and its extras) is a cold
   # from-scratch build — as thrash-prone as any `lean-cache build`, and reached
   # not just by hand but by `use`'s auto-install. Take a host build slot so it
   # serializes with policied cold builds
@@ -1627,6 +1627,11 @@ EOF
   # that breaks consumer builds is worse than none.
   local -a targets=(Mathlib)
   [[ -d "$build/.lake/packages/proofwidgets" ]] && targets+=(widgetJsAll)
+  # Best-effort: a release's importGraph may declare no `graph` target.
+  # `--no-build` exits 3 for one that needs building and 1 for an unknown one.
+  local graph_rc=0
+  ( cd "$build" && lake build --no-build @importGraph/graph ) >/dev/null 2>&1 || graph_rc=$?
+  [[ "$graph_rc" -ne 0 && "$graph_rc" -ne 3 ]] || targets+=(@importGraph/graph)
   log "building the cache: lake build ${targets[*]} (may take minutes)"
   ( cd "$build" && LEAN_CACHE_FORCE_WAIT=1 through_runner lake build "${targets[@]}" ) \
     || die "lake build failed — aborting so the cache is not published half-built"

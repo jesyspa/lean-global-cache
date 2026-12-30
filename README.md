@@ -74,8 +74,9 @@ modes. On a shared host the cache belongs to a dedicated user, so agents
 running as other users cannot modify it. Agents that run as the same Unix
 user can still modify each other's worktrees and that user's build store.
 
-**Lake still checks reused builds.** `publish-build` stores a worktree's
-`.lake/build` under its repository, project path, commit and toolchain.
+**Lake still checks reused builds.** `publish-build`, and a cold
+`lean-cache build` of a clean worktree, store its `.lake/build` under its
+repository, project path, commit and toolchain.
 `seed-build`, which `use` and the checkout hook call, restores a stored build
 only on an exact match. It hardlinks the `.olean` files and copies Lake's
 trace files, so Lake's own hash checks rebuild any module whose sources or
@@ -152,9 +153,9 @@ or later, because `use` adds a wildcard `safe.directory` entry.
   `ROOT`, and `use` links `~/.elan` to it when `~/.elan` does not exist, is a
   dangling symlink, or links to another lean-cache root. Any other `~/.elan`
   stays as it is.
-- **Build store.** `~/.cache/lean-global-cache/builds`, which only
-  `publish-build` writes. `use` prunes old entries, and `prune-builds` does so
-  on demand.
+- **Build store.** `~/.cache/lean-global-cache/builds`, which `publish-build`
+  and cold builds through `lean-cache build` write. `use` prunes old entries,
+  and `prune-builds` does so on demand.
 - **Event log.** `$LOG_DIR/events.<user>.log`, with one line for each
   install, `use`, stored or restored build, `verify` run, build-slot wait and
   cold build sent to the background. `stats` summarizes it.
@@ -210,6 +211,19 @@ a foreground Claude Code tool call, it exits with code 75 and prints the
 command to run in the background instead; `--wait` or
 `LEAN_CACHE_FORCE_WAIT=1` builds anyway.
 
+Worktrees at the same commit do not repeat each other's cold build. The first
+one with no uncommitted changes builds and stores its result; one that starts
+meanwhile waits, then starts from that result.
+
+To hand builds to a job scheduler of your own, set `BUILD_RUNNER` to a command
+prefix, for example `BUILD_RUNNER="nice -n 10"`. Every `lake build` that
+lean-cache starts, warm or cold, then runs through it, and lean-cache takes no
+slots. The runner decides when a build starts. It must run the command it is
+given in the current directory and pass on its exit code. When it does not run
+the command, it must exit with 75 (try again in the background) or 125 to 127.
+For a build that may wait without a limit, it gets
+`CLAUDE_BASH_MODE=background`.
+
 The optional `lake` shim sends bare `lake build` through the same queue.
 `INSTALL_LAKE_SHIM=1 ./deploy.sh` installs it as `~/.local/bin/lake`, and
 refuses when a `lake` that it did not install is already there. Keep
@@ -231,6 +245,7 @@ config file, which overrides the defaults.
 | BIN | `LEAN_CACHE_BIN` | the running `lean-cache` |
 | BUILDS | `LEAN_CACHE_BUILDS` | `~/.cache/lean-global-cache/builds` |
 | INSTALL_LAKE_SHIM | `LEAN_CACHE_INSTALL_LAKE_SHIM` | `0` |
+| BUILD_RUNNER | `LEAN_CACHE_BUILD_RUNNER` | empty: no runner. Set the variable to an empty value to turn a configured runner off |
 | LOG_DIR | `LEAN_CACHE_LOG_DIR` | `$ROOT/log` |
 | | `LEAN_CACHE_LOCK_WAIT` | seconds to wait for a busy lock: 3600 for installs, 300 for the build store |
 | | `LEAN_CACHE_AUTO_INSTALL` | `1`; `0` makes `use` fail when the version is missing |
@@ -238,16 +253,18 @@ config file, which overrides the defaults.
 The config file is shell, sourced from `LEAN_CACHE_CONF` if that is set, and
 otherwise from the first of `~/.config/lean-cache/lean-cache.conf`,
 `/etc/lean-cache/lean-cache.conf` and `/etc/lean-cache.conf` that exists.
-`lean-cache config` prints the resolved settings.
+`lean-cache config` prints the resolved settings. A package of lean-cache can
+ship defaults for the CLI in `lib/lean_global_cache/defaults.conf`, next to its
+`bin/`; the config file overrides them.
 
 ## Platforms and limitations
 
-- Linux is the supported platform, and CI runs the test suite there. On macOS
-  the scripts run under the stock Bash 3.2, but the suite only emulates
-  macOS. macOS has no `flock(1)`, so cold builds are not queued and every lock
-  is a lock directory. A killed process can leave one behind as `<lock>.d`;
-  remove it only after confirming that its holder has exited. Windows is not
-  supported.
+- Linux is the supported platform, and CI runs the test suite there. On
+  macOS the scripts run under the stock Bash 3.2, but the suite only
+  emulates macOS. macOS has no `flock(1)`, so cold builds neither queue nor
+  wait for each other, and every other lock is a lock directory. A killed
+  process can leave one behind as `<lock>.d`; remove it only after
+  confirming that its holder has exited. Windows is not supported.
 - The filesystem that holds your projects must support symlinks. Keep the
   build store on the same filesystem as your worktrees, because restoring a
   build hardlinks `.olean` files and copies them across filesystems.

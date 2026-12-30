@@ -56,12 +56,16 @@ propose adding a sudo rule.
   does no harm.
 - **Reuse a warm build in sibling worktrees:** after a commit that compiles,
   run `lean-cache publish-build`. A worktree checked out at that exact commit
-  is seeded from it by `lean-cache use` or by the checkout hook.
+  is seeded from it by `lean-cache use` or by the checkout hook. A cold
+  `lean-cache build` of a worktree without uncommitted changes stores its result
+  too.
 - **Many builds at once:** `lean-cache build` (or `lake build` when the
   lean-cache `lake` shim is installed) starts warm builds at once and queues
-  cold full builds on a few host-wide slots. Exit code 75 means "this cold
-  build will not fit in a foreground call": re-run the printed command in the
-  background or with a long timeout.
+  cold full builds on a few host-wide slots, or runs every build through the
+  `runner` that `lean-cache config` prints. A cold build waits while another
+  worktree builds the same commit, then starts from its result. Exit code 75
+  means "this build will not start or fit in a foreground call": re-run the last
+  printed command in the background or with a long timeout.
 - **Change the Mathlib or toolchain version:** edit `lakefile` and
   `lean-toolchain`, then run `lean-cache unuse`, `lake update`,
   `lean-cache use` and `lean-cache status`. `lake update` needs writable

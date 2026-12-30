@@ -1,6 +1,6 @@
 version = 1
 repo = "lean-global-cache"
-requires = []
+requires = ["compute"]
 
 [install]
 lib-dirs = { tags = "lean_global_cache" }

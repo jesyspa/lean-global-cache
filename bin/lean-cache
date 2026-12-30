@@ -20,6 +20,16 @@
 
 set -euo pipefail
 
+# Under sudo this runs as OWNER on another user's behalf. sudo's env_reset
+# keeps the caller's PATH unless sudoers sets secure_path, so never
+# resolve commands through it there. (The shebang is absolute for the same
+# reason.)
+if [[ -n "${SUDO_USER:-}" ]]; then
+  PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+fi
+
+SELF="$(realpath "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")"
+
 # --- Config resolution -------------------------------------------------------
 # The single-user default needs no config file at all: the cache is owned by and
 # lives under the current user's home. A config file is only for a shared,
@@ -32,6 +42,13 @@ set -euo pipefail
 # This block is inlined (not sourced from lib/config.sh) so the CLI stays a
 # single self-contained file installable via `install bin/lean-cache`; keep the
 # two in sync.
+# Unless LEAN_CACHE_CONF is set, ../lib/lean_global_cache/defaults.conf relative
+# to the installed CLI is sourced first, so whoever packages lean-cache can ship
+# defaults that the config file overrides. Only the CLI reads it, so it must not
+# set anything that deploy.sh needs too.
+_c="${SELF%/*}/../lib/lean_global_cache/defaults.conf"
+# shellcheck source=/dev/null
+[[ -z "${LEAN_CACHE_CONF:-}" && -r "$_c" ]] && . "$_c"
 _conf=""
 if [[ -n "${LEAN_CACHE_CONF:-}" ]]; then
   [[ -r "$LEAN_CACHE_CONF" ]] && _conf="$LEAN_CACHE_CONF"
@@ -56,15 +73,6 @@ ROOT="${LEAN_CACHE_ROOT:-${ROOT:-${XDG_DATA_HOME:-$HOME/.local/share}/lean-globa
 # otherwise re-run `id -un` (log_event, require_owner, register_safe_dirs, ...).
 ME="$(id -un)"
 
-# Under sudo this runs as OWNER on another user's behalf. sudo's env_reset
-# keeps the caller's PATH unless sudoers sets secure_path, so never
-# resolve commands through it there. (The shebang is absolute for the same
-# reason.)
-if [[ -n "${SUDO_USER:-}" ]]; then
-  PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-fi
-
-SELF="$(realpath "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")"
 BIN="${LEAN_CACHE_BIN:-${BIN:-$SELF}}"
 
 LAKES="$ROOT/lakes"
@@ -108,6 +116,15 @@ BUILD_KEEP_DAYS="${LEAN_CACHE_BUILD_KEEP_DAYS:-${BUILD_KEEP_DAYS:-7}}"
 # provisions the dir setgid+sticky so any group member can create its file but
 # not remove another's. `stats` reads it; nothing else depends on it.
 LOG_DIR="${LEAN_CACHE_LOG_DIR:-${LOG_DIR:-$ROOT/log}}"
+
+# Command prefix that every `lake build` runs through, split on whitespace.
+# Empty (the default) runs builds directly and queues cold ones on the build
+# slots; with a runner, lean-cache takes no slot. The runner must run the command
+# it is given in the current directory and pass on its exit code, or exit with 75
+# or 125-127 when it did not run it. An empty LEAN_CACHE_BUILD_RUNNER turns a
+# configured runner off.
+RUNNER=()
+read -ra RUNNER <<<"${LEAN_CACHE_BUILD_RUNNER-${BUILD_RUNNER:-}}"
 
 # Absolute path of the installed CLI, which require_owner re-executes.
 INSTALLED_SELF="$BIN"
@@ -284,6 +301,10 @@ Builds
                         LEAN_CACHE_BUILD_SLOTS host-wide slots (default 2); in
                         a foreground Claude Code call it exits 75 instead,
                         unless --wait or LEAN_CACHE_FORCE_WAIT=1 is given.
+                        Worktrees at the same commit cold-build one at a time,
+                        and the later ones start from the first one's result.
+                        With BUILD_RUNNER configured, every build runs through
+                        that command instead of waiting for a slot.
                         A path must be . or contain a slash; other arguments
                         go to lake.
   publish-build [path]  Build, then store .lake/build for this commit so other
@@ -623,9 +644,9 @@ build_slot_config() {
 # blocks work: if no slot frees up within LEAN_CACHE_BUILD_WAIT seconds (or
 # the lock files are unusable), the build proceeds unserialized with a note.
 # LEAN_CACHE_BUILD_SLOTS=0 disables serialization entirely, as does a host
-# with no flock(1) (macOS), after a warning.
+# with no flock(1) (macOS), after a warning. A build runner replaces the slots.
 acquire_build_slot() { # arg: message prefix
-  [[ -n "${LEAN_CACHE_BUILD_SLOT_HELD:-}" ]] && return 0
+  [[ -n "${LEAN_CACHE_BUILD_SLOT_HELD:-}" || ${#RUNNER[@]} -gt 0 ]] && return 0
   local who="${1:-$PROG}" slots wait base i waited=0
   build_slot_config
   slots="$BUILD_SLOT_COUNT"; base="$BUILD_SLOT_BASE"
@@ -694,6 +715,10 @@ cmd_slots() {
   [[ $# -eq 0 ]] || usage
   build_slot_config
   local slots="$BUILD_SLOT_COUNT" base="$BUILD_SLOT_BASE"
+  if [[ ${#RUNNER[@]} -gt 0 ]]; then
+    echo "build slots unused: builds run through '${RUNNER[*]}'"
+    return 0
+  fi
   if [[ "$slots" -le 0 ]]; then
     echo "build serialization disabled (LEAN_CACHE_BUILD_SLOTS=0)"
     return 0
@@ -760,6 +785,23 @@ real_lake() {
   printf '%s' "$REAL_LAKE"
 }
 
+# Run a build command through the build runner, if there is one. A build inside
+# another lean-cache build is part of it and runs directly. The caller can wait
+# when LEAN_CACHE_FORCE_WAIT is set, which the runner learns from
+# CLAUDE_BASH_MODE=background (see in_bounded_foreground).
+through_runner() { # args: command...
+  if [[ ${#RUNNER[@]} -eq 0 || -n "${LEAN_CACHE_BUILD_SLOT_HELD:-}" ]]; then
+    "$@"; return
+  fi
+  local vars=(LEAN_CACHE_BUILD_SLOT_HELD=1)
+  [[ -z "${LEAN_CACHE_FORCE_WAIT:-}" ]] || vars+=(CLAUDE_BASH_MODE=background)
+  env "${vars[@]}" "${RUNNER[@]}" "$@"
+}
+
+# True when exit code $1 of a build is lake's own. The others mean that the
+# build runner did not start it (75, 125-127) or that a signal ended it.
+build_finished() { [[ "$1" -lt 125 && "$1" -ne "$BUILD_BAIL_CODE" ]]; }
+
 # Run `lake build` in $1 with git's hook-injected environment scrubbed and a
 # heartbeat line every 30s, so a session watching a silent non-TTY pipe can tell
 # a minutes-long build is alive. The scrub matters when we run under a git hook
@@ -770,15 +812,17 @@ real_lake() {
 run_lake_build() { # args: root message-prefix [lake build args...]
   local root="$1" who="$2" pid hb rc=0 lake; shift 2
   lake="$(real_lake)"
-  ( cd "$root" && env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_PREFIX \
-      -u GIT_COMMON_DIR -u GIT_OBJECT_DIRECTORY -u GIT_QUARANTINE_PATH "$lake" build "$@" ) &
+  ( cd "$root" || exit 1
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX \
+      GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_QUARANTINE_PATH
+    through_runner "$lake" build "$@" ) 7>&- &
   pid=$!
   # The heartbeat (and the sleep it is in the middle of when killed) must not
-  # inherit our fds: fd 8/9 are the build-slot and publish locks — an orphaned
-  # sleep holding them would keep the slot "busy" for up to 30s after the build
+  # inherit our fds: fd 7/8/9 are the commit, build-slot and publish locks — an
+  # orphaned sleep holding them would keep the slot "busy" for up to 30s after the build
   # — and an inherited stdout/stderr would hold a caller's $(...) capture pipe
   # open just as long.
-  ( t=0; while sleep 30 >/dev/null 2>&1; do t=$((t + 30)); echo "$who: still building (${t}s)..." >&2; done ) 8>&- 9>&- &
+  ( t=0; while sleep 30 >/dev/null 2>&1; do t=$((t + 30)); echo "$who: still building (${t}s)..." >&2; done ) 7>&- 8>&- 9>&- &
   hb=$!
   wait "$pid" || rc=$?
   kill "$hb" 2>/dev/null || true
@@ -795,19 +839,27 @@ has_local_oleans() { # arg: proj
   [[ -n "$f" ]]
 }
 
-# True when a stored warm build matches the worktree's exact (HEAD commit,
-# toolchain slug) — the same match `seed-build` uses. Runs in a subshell so
-# normalize_version's global writes don't leak.
+# Print the store dir for the worktree's exact (HEAD commit, toolchain slug),
+# the key `seed-build` uses, whether or not a build is stored there. Runs in a
+# subshell so normalize_version's global writes don't leak.
+head_build_store() ( # arg: proj
+  [[ -f "$1/lean-toolchain" ]] || return 1
+  commit="$(git -C "$1" rev-parse HEAD 2>/dev/null)" || return 1
+  normalize_version "$(<"$1/lean-toolchain")" 2>/dev/null
+  build_store_for "$1" "$commit" "$SLUG" || return 1
+  printf '%s' "$_BSF"
+)
+
 stored_warm_build_matches() { # arg: proj
-  local proj="$1" commit slug store
-  [[ -f "$proj/lean-toolchain" ]] || return 1
-  commit="$(git -C "$proj" rev-parse HEAD 2>/dev/null)" || return 1
-  [[ -n "$commit" ]] || return 1
-  slug="$( { normalize_version "$(<"$proj/lean-toolchain")" && printf '%s' "$SLUG"; } 2>/dev/null )" || slug=""
-  [[ -n "$slug" ]] || return 1
-  build_store_for "$proj" "$commit" "$slug" || return 1
-  store="$_BSF"
-  [[ -d "$store/lib" ]]
+  local store
+  store="$(head_build_store "$1")" && [[ -d "$store/lib" ]] && ! build_is_partial "$store"
+}
+
+# Restore the stored build of HEAD into a worktree that has no oleans yet.
+seed_if_empty() { # arg: proj
+  if has_local_oleans "$1" || ! stored_warm_build_matches "$1"; then return 0; fi
+  # Best-effort: without the stored build, lake builds the same thing itself.
+  cmd_seed_build "$1" || log "could not restore the stored build of $1; building without it"
 }
 
 # Classify a build as warm/incremental vs cold/full. "Cold/full" means no stored
@@ -848,44 +900,109 @@ in_bounded_foreground() {
   [[ -n "${CLAUDECODE:-}" ]]
 }
 
+# Before a cold build of $1, wait while another worktree cold-builds the same
+# commit, and start from the result it stored. On return fd 7 holds the commit's
+# lock if later worktrees should wait for this build: its tree is clean, so its
+# result can be stored, and no complete build is stored yet. The wait has no
+# limit, because the kernel drops the lock when its holder exits. Locking and
+# seeding are best-effort, since lake can always build everything itself: without
+# flock(1), outside a git checkout or when the lock fails, the build does not
+# wait. Sets COMMIT_LOCKED.
+COMMIT_LOCKED=0
+lock_cold_commit() { # args: proj message-prefix
+  local proj="$1" who="$2" store lock t0
+  have_flock && store="$(head_build_store "$proj")" || return 0
+  mkdir -p "$BUILDS/.building" || return 0
+  lock="${store#"$BUILDS/"}"; lock="$BUILDS/.building/${lock//\//.}.lock"
+  { exec 7>"$lock"; } 2>/dev/null || return 0
+  if ! flock -n 7; then
+    t0="$(date +%s)"
+    echo "$who: another worktree is building this commit; waiting to start from its result" >&2
+    until flock -w 60 7; do
+      [[ $? -eq 1 ]] || { exec 7>&-; return 0; }
+      echo "$who: still waiting for the build of this commit ($(( $(date +%s) - t0 ))s)..." >&2
+    done
+    log_event shared wait=$(( $(date +%s) - t0 ))
+  fi
+  [[ ! -d "$store/lib" ]] || SEED_PARTIAL=1 cmd_seed_build "$proj" \
+    || log "could not restore the stored build of $proj; building without it"
+  if tree_clean_for_build "$proj" && ! stored_warm_build_matches "$proj"; then
+    COMMIT_LOCKED=1
+  else
+    exec 7>&-
+  fi
+}
+
+# `lake build` for a cold worktree: one per commit at a time, on a build slot
+# unless waiting brought a complete stored build, and stored for the other
+# worktrees at this commit.
+run_cold_build() { # args: proj who [lake build args...]
+  local proj="$1" who="$2" rc=0 result=green commit t0 stamp; shift 2
+  lock_cold_commit "$proj" "$who"
+  stored_warm_build_matches "$proj" || acquire_build_slot "$who"
+  if [[ "$COMMIT_LOCKED" -eq 0 ]]; then
+    run_lake_build "$proj" "$who" "$@"; return
+  fi
+  commit="$(git -C "$proj" rev-parse HEAD)" || return 1
+  t0="$(date +%s)"
+  stamp="$(mktemp "$BUILDS/.building/.stamp.XXXXXX")" || return 1
+  run_lake_build "$proj" "$who" "$@" || rc=$?
+  if [[ $# -gt 0 ]]; then result=partial
+  elif [[ "$rc" -ne 0 ]]; then result=non-green; fi
+  if build_finished "$rc" && has_local_oleans "$proj"; then
+    # Best-effort: storing helps other worktrees; this build is done either way.
+    store_build "$proj" "$commit" "$result" "$t0" "$stamp" \
+      || log "the build of $proj was not stored for other worktrees"
+  fi
+  rm -f "$stamp"
+  exec 7>&-
+  return "$rc"
+}
+
+# Print how to repeat a build that did not start in a call that can wait for it.
+# RERUN_HINT (set by the caller) is the command the caller typed.
+print_rerun() {
+  echo "  Run this in the background, or with a timeout of 10 minutes or more:"
+  echo "    LEAN_CACHE_FORCE_WAIT=1 ${RERUN_HINT:-lake build}"
+}
+
 # The shared build policy, used by `lake build` (via the shim, which delegates to
 # `lean-cache build`) and by `lean-cache build` directly:
-#   - a build riding a parent's slot (LEAN_CACHE_BUILD_SLOT_HELD) completes now,
+#   - a build inside another one (LEAN_CACHE_BUILD_SLOT_HELD) completes now,
 #     no re-acquire, no bail — the parent already committed to building;
+#   - a worktree without oleans first takes the stored build of its commit;
 #   - warm/incremental builds run immediately, foreground, NO slot (feel exactly
 #     like a plain `lake build`);
-#   - cold/full builds serialize on a host slot and run to completion when we can
-#     block (force-wait, or anything in_bounded_foreground rejects — the
-#     wake-on-completion path), but in a bounded foreground call they bail with
-#     instructions rather than be killed mid-build.
-# RERUN_HINT (set by the caller) is the command the caller typed; a bail prints
-# it prefixed with LEAN_CACHE_FORCE_WAIT=1.
+#   - cold/full builds go through run_cold_build when we can block (force-wait,
+#     or anything in_bounded_foreground rejects — the wake-on-completion path),
+#     but in a bounded foreground call they bail with instructions rather than be
+#     killed mid-build.
+# With a build runner, warm and cold builds alike run through it, and it decides
+# when they start.
 run_build_policied() { # args: proj who [lake build args...]
-  local proj="$1" who="$2"; shift 2
+  local proj="$1" who="$2" rc=0; shift 2
 
   if [[ -n "${LEAN_CACHE_BUILD_SLOT_HELD:-}" ]]; then
     run_lake_build "$proj" "$who" "$@"; return
   fi
+  seed_if_empty "$proj"
   if ! is_cold_build "$proj"; then
-    run_lake_build "$proj" "$who" "$@"; return
-  fi
-
-  # Cold/full from here.
-  if [[ -n "${LEAN_CACHE_FORCE_WAIT:-}" ]]; then
-    acquire_build_slot "$who"
-    run_lake_build "$proj" "$who" "$@"; return
-  fi
-  if in_bounded_foreground; then
+    run_lake_build "$proj" "$who" "$@" || rc=$?
+  elif [[ -z "${LEAN_CACHE_FORCE_WAIT:-}" ]] && in_bounded_foreground; then
     {
       echo "$who: cold full build of $proj not started: it would outlast a foreground Claude Code call."
-      echo "  Run this in the background, or with a timeout of 10 minutes or more:"
-      echo "    LEAN_CACHE_FORCE_WAIT=1 ${RERUN_HINT:-lake build}"
+      print_rerun
     } >&2
     log_event bail where=build
     exit "$BUILD_BAIL_CODE"
+  else
+    run_cold_build "$proj" "$who" "$@" || rc=$?
   fi
-  acquire_build_slot "$who"
-  run_lake_build "$proj" "$who" "$@"
+  if [[ "$rc" -eq "$BUILD_BAIL_CODE" && ${#RUNNER[@]} -gt 0 ]]; then
+    { echo "$who: the build runner did not start the build of $proj."; print_rerun; } >&2
+    log_event bail where=runner
+  fi
+  return "$rc"
 }
 
 # Continue as the cache owner from /, re-executing via sudo when the caller is
@@ -1421,7 +1538,7 @@ EOF
   local -a targets=(Mathlib)
   [[ -d "$build/.lake/packages/proofwidgets" ]] && targets+=(widgetJsAll)
   log "building the cache: lake build ${targets[*]} (may take minutes)"
-  ( cd "$build" && lake build "${targets[@]}" ) \
+  ( cd "$build" && LEAN_CACHE_FORCE_WAIT=1 through_runner lake build "${targets[@]}" ) \
     || die "lake build failed — aborting so the cache is not published half-built"
 
   log "publishing to $pkgs"
@@ -1871,7 +1988,8 @@ cmd_refresh() {
 # whatever .lake/build holds (typically a stale leftover from a reused worktree)
 # rather than preserving it: the replacement can't be a false green, and
 # preserving a stale build is what forces a needless full rebuild. Safe to call
-# from a hook.
+# from a hook. A partial build (see build_is_partial) counts as none unless
+# SEED_PARTIAL is set.
 cmd_seed_build() (
   [[ $# -le 1 ]] || usage
   local proj="${1:-.}"
@@ -1891,7 +2009,7 @@ cmd_seed_build() (
   [[ -d "$BUILDS" ]] || { log_event seed hit=0 repo="$_RI" commit="${commit:0:12}" slug="$SLUG"; return 0; }
   lock_build_store shared || return 1
   recover_build_store "$store" || return 1
-  if [[ ! -d "$store/lib" ]]; then            # no warm build stored for this exact (commit, slug)
+  if [[ ! -d "$store/lib" ]] || { [[ -z "${SEED_PARTIAL:-}" ]] && build_is_partial "$store"; }; then
     log_event seed hit=0 repo="$_RI" commit="${commit:0:12}" slug="$SLUG"
     return 0
   fi
@@ -1950,7 +2068,8 @@ cmd_clean() {
 # stored build is an honest snapshot of committed sources; tree_clean=1 in the
 # manifest records that lake exited 0 (a green build). A non-green build is still
 # published (tree_clean=0) to seed future incremental builds, but never
-# overwrites a stored green build of the same commit.
+# overwrites a stored green build of the same commit. A cold build waits for
+# another worktree that builds the same commit, like any other cold build.
 cmd_publish_build() (
   [[ $# -le 1 ]] || usage
   # Publishing must build synchronously; never take the cold-build bail path.
@@ -1980,14 +2099,41 @@ cmd_publish_build() (
 
   local pub_t0; pub_t0="$(date +%s)"
   log "building $proj before publishing (this can take minutes)"
+  ! is_cold_build "$proj" || lock_cold_commit "$proj" "$PROG publish-build"
   acquire_build_slot "$PROG publish-build"
   # A failed build is still publishable: its .lake/build holds honest olean/trace
   # pairs for the modules that did compile, which seed a faster incremental build.
-  # green (lake exited 0) is what the manifest records as tree_clean.
-  local green=0
-  if run_lake_build "$proj" "$PROG publish-build"; then green=1; fi
+  local result=green rc=0
+  run_lake_build "$proj" "$PROG publish-build" || rc=$?
+  [[ "$rc" -eq 0 ]] || result=non-green
+  [[ ${#RUNNER[@]} -eq 0 ]] || build_finished "$rc" \
+    || die "the build through '${RUNNER[*]}' exited $rc before lake finished; nothing published"
+  store_build "$proj" "$commit" "$result" "$pub_t0"
+)
+
+# True when $1 is still a clean checkout of commit $2 and, given a file $3, no
+# tracked file was written after it. The file catches an edit that was reverted
+# while lake ran, whose oleans can disagree with the sources.
+worktree_unchanged() { # args: proj commit [stamp file]
+  [[ "$(git -C "$1" rev-parse HEAD)" == "$2" ]] && tree_clean_for_build "$1" || return 1
+  [[ -n "${3:-}" ]] || return 0
+  local written
+  written="$(cd "$1" && git ls-files -z -- :/ \
+    | xargs -0 sh -c 'find "$@" -maxdepth 0 -newer "$0"' "$3")" && [[ -z "$written" ]]
+}
+
+# Store the .lake/build that a build of $1 at commit $2 left, for worktrees at
+# the same commit. $3 is green (lake exited 0), non-green, or partial: a build of
+# chosen targets, which says nothing about the rest of the commit. $4 is the
+# epoch at which the build started. $5, a file made just before the build, also
+# refuses the build if a tracked file was written since.
+store_build() ( # args: proj commit green|non-green|partial start [stamp file]
+  local proj="$1" commit="$2" result="$3" pub_t0="$4" stamp="${5:-}" green=0 complete=1
+  [[ "$result" != green ]] || green=1
+  [[ "$result" != partial ]] || complete=0
+  normalize_version "$(<"$proj/lean-toolchain")"
   [[ -d "$proj/.lake/build/lib" ]] || die "$proj has no .lake/build/lib to publish"
-  [[ "$(git -C "$proj" rev-parse HEAD)" == "$commit" ]] && tree_clean_for_build "$proj" \
+  worktree_unchanged "$proj" "$commit" "$stamp" \
     || die "project changed during build; refusing to publish"
 
   build_store_for "$proj" "$commit" "$SLUG"
@@ -2004,12 +2150,12 @@ cmd_publish_build() (
   local _olean
   while IFS= read -r _olean; do oleans+=("$_olean"); done \
     < <(find "$incoming/lib" -name '*.olean' 2>/dev/null)
-  printf 'repo=%s\ncommit=%s\ntoolchain=%s\nslug=%s\noleans=%s\npublished_by=%s\npublished_at=%s\ntree_clean=%s\n' \
+  printf 'repo=%s\ncommit=%s\ntoolchain=%s\nslug=%s\noleans=%s\npublished_by=%s\npublished_at=%s\ntree_clean=%s\ncomplete=%s\n' \
     "$rid" "$commit" "$TOOLCHAIN" "$SLUG" \
-    "${#oleans[@]}" "$ME" "$(date +%s)" "$green" \
+    "${#oleans[@]}" "$ME" "$(date +%s)" "$green" "$complete" \
     > "$incoming/.seed-manifest" || return 1
   normalize_build_store "$incoming" || return 1
-  [[ "$(git -C "$proj" rev-parse HEAD)" == "$commit" ]] && tree_clean_for_build "$proj" \
+  worktree_unchanged "$proj" "$commit" "$stamp" \
     || die "project changed during snapshot; refusing to publish"
 
   lock_build_store exclusive || return 1
@@ -2020,7 +2166,7 @@ cmd_publish_build() (
   # Leave the stored green build in place, and never fail the caller.
   if [[ "$green" -eq 0 ]] && build_is_green "$store"; then
     log_event publish repo="$rid" commit="${commit:0:12}" slug="$SLUG" green="$green" secs=$(( $(date +%s) - pub_t0 ))
-    log "keeping stored green build for $TCVER @ ${commit:0:12}; not overwriting with a non-green build"
+    log "keeping stored green build for $TCVER @ ${commit:0:12}; not overwriting with a $result build"
     return 0
   fi
   mkdir -p "${store%/*}" || return 1
@@ -2035,7 +2181,7 @@ cmd_publish_build() (
   fi
   rm -rf "$old"
   log_event publish repo="$rid" commit="${commit:0:12}" slug="$SLUG" green="$green" secs=$(( $(date +%s) - pub_t0 ))
-  log "published $([[ "$green" -eq 1 ]] && echo green || echo non-green) build for $TCVER @ ${commit:0:12} -> $store"
+  log "published $result build for $TCVER @ ${commit:0:12} -> $store"
 
   # Rotate this repo's store: the build just published is now "latest" and is
   # kept; older non-latest builds past the window are dropped.
@@ -2066,6 +2212,13 @@ build_is_green() { # arg: build store dir
   local content
   content="$(<"$1/.seed-manifest")" 2>/dev/null || return 1
   [[ $'\n'"$content"$'\n' == *$'\n'"tree_clean=1"$'\n'* ]]
+}
+
+# True if a stored build dir holds a build of chosen targets only. Such an entry
+# leaves a worktree mostly cold, so only a cold build, which knows that, starts
+# from it.
+build_is_partial() { # arg: build store dir
+  grep -qx 'complete=0' "$1/.seed-manifest" 2>/dev/null
 }
 
 # Rotate one repo's store dir ($BUILDS/<repo>): keep the newest build per slug
@@ -2147,6 +2300,9 @@ cmd_prune_builds() (
   lock_build_store exclusive || return 1
   find "$BUILDS" -mindepth 1 -maxdepth 1 -name '.incoming.*' -mmin +1440 \
     -exec rm -rf {} + 2>/dev/null || true
+  # A lock older than a day can still be held. Removing it then costs at most a
+  # duplicate build.
+  find "$BUILDS/.building" -type f -mmin +1440 -delete 2>/dev/null || true
   local repo
   for repo in "$BUILDS"/*/; do
     [[ -d "$repo" ]] || continue
@@ -2287,7 +2443,8 @@ exec \"\${LEAN_CACHE_BIN:-$HOOK_BIN}\" commit-hint \"\$root\""
 # the transparent `lake` shim takes. Warm/incremental builds run immediately with
 # no slot; cold/full builds serialize on a host slot and either run to completion
 # (force-wait, or anything in_bounded_foreground rejects) or bail in a bounded
-# foreground call. `--wait` forces block-to-completion regardless of mode. Extra
+# foreground call. A build runner replaces the slots and takes warm builds too.
+# `--wait` forces block-to-completion regardless of mode. Extra
 # args go to `lake build` verbatim.
 cmd_build() {
   local wait=0 rest=()
@@ -2347,6 +2504,7 @@ cmd_config() {
   [[ $# -eq 0 ]] || usage
   printf 'owner:  %s\ngroup:  %s\nroot:   %s\nbin:    %s\nbuilds: %s\nelan:   %s\n' \
     "$OWNER" "$GROUP" "$ROOT" "$BIN" "$BUILDS" "$ELAN_HOME"
+  [[ ${#RUNNER[@]} -eq 0 ]] || printf 'runner: %s\n' "${RUNNER[*]}"
 }
 
 # Summarize the event log: read every readable events.*.log, keep events within

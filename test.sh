@@ -1522,6 +1522,114 @@ check "stored-warm build classifies as warm (fg)" "1" "$(grep -c '^lake build' "
 check "stored-warm build does not bail"          "0" "$rc"
 }
 
+group_runner() {
+new_cache
+STUB="$TMP/stub"; write_lake_stub "$STUB"
+new_policy_projects
+
+echo "== build runner (hermetic) =="
+# A scheduler stand-in: it logs its command, and like a real one starts nothing
+# in a call that cannot wait.
+export RUNNER_LOG="$TMP/runner.log"
+cat > "$TMP/runner" <<'RN'
+#!/usr/bin/env bash
+echo "$*" >> "$RUNNER_LOG"
+[[ "${CLAUDE_BASH_MODE:-}" != foreground ]] || exit 75
+exec "$@"
+RN
+chmod +x "$TMP/runner"
+export LEAN_CACHE_BUILD_RUNNER="$TMP/runner"
+
+for proj in "$WP" "$CP"; do
+  : > "$RUNNER_LOG"; : > "$TMP/run.log"; rc=0
+  PATH="$STUB:$PATH" LAKE_LOG="$TMP/run.log" "$CLI" build "$proj" Proj.X >/dev/null 2>&1 || rc=$?
+  check "${proj##*/} build exits 0"                 "0" "$rc"
+  check "${proj##*/} build goes through the runner" "$STUB/lake build Proj.X" "$(cat "$RUNNER_LOG")"
+  check "${proj##*/} build reaches lake once"       "1" "$(grep -c '^lake build Proj.X' "$TMP/run.log")"
+done
+check "no build with a runner touches the slots" "" "$(find "$TMP" -maxdepth 1 -name '*slot*.lock')"
+
+: > "$TMP/run.log"; rc=0
+out="$(PATH="$STUB:$PATH" CLAUDE_BASH_MODE=foreground LAKE_LOG="$TMP/run.log" "$CLI" build "$WP" 2>&1)" || rc=$?
+check "a build the runner does not start exits 75" "75" "$rc"
+rerun="$(printf '%s\n' "$out" | tail -n 1)"
+rc=0
+CLAUDE_BASH_MODE=foreground PATH="$REPO_DIR/bin:$STUB:$PATH" LAKE_LOG="$TMP/run.log" \
+  bash -c "$rerun" >/dev/null 2>&1 || rc=$?
+check "the printed re-run makes the runner wait"   "0 1" "$rc $(grep -c '^lake build' "$TMP/run.log")"
+
+rc=0
+PATH="$STUB:$PATH" LEAN_CACHE_BUILD_RUNNER="env false_runner_missing" "$CLI" publish-build "$WP" >/dev/null 2>&1 || rc=$?
+check "publish-build fails when the runner fails"  "1" "$rc"
+check "publish-build stores nothing then"          "no" "$(haspub "$(git -C "$WP" rev-parse HEAD)")"
+
+echo "== installed defaults (hermetic) =="
+unset LEAN_CACHE_BUILD_RUNNER
+mkdir -p "$TMP/inst/bin" "$TMP/inst/lib/lean_global_cache"
+install -m 0755 "$CLI" "$TMP/inst/bin/lean-cache"
+echo 'BUILD_RUNNER="shipped runner"' > "$TMP/inst/lib/lean_global_cache/defaults.conf"
+ln -s "$TMP/inst/bin/lean-cache" "$TMP/linked-lean-cache"
+runner_of() { "$TMP/linked-lean-cache" config | sed -n 's/^runner: *//p'; }
+check "the CLI reads the defaults shipped with it" "shipped runner" "$(runner_of)"
+mkdir -p "$HOME/.config/lean-cache"
+printf 'BUILD_RUNNER=nice\n' > "$HOME/.config/lean-cache/lean-cache.conf"
+check "the config file overrides the defaults"     "nice" "$(XDG_CONFIG_HOME="$HOME/.config" runner_of)"
+check "an empty variable turns the runner off"     "" "$(LEAN_CACHE_BUILD_RUNNER="" runner_of)"
+}
+
+group_sharing() {
+new_cache
+export LEAN_CACHE_BUILD_SLOTS=0
+
+echo "== one cold build per commit (hermetic) =="
+# This lake says whether it started cold, writes an olean, and with GATE set
+# first reports that it runs and waits to be let on. The gate opens at the second
+# build's first line of output, which it prints when it waits and when it builds.
+STUB="$TMP/stub"; mkdir -p "$STUB"
+cat > "$STUB/lake" <<'LK'
+#!/usr/bin/env bash
+o=.lake/build/lib/lean/Proj/A.olean
+if [[ -e "$o" ]]; then echo "warm $PWD"; else echo "cold $PWD"; fi | tee -a "$LAKE_LOG"
+if [[ -n "${GATE:-}" ]]; then echo running > "$GATE.running"; read -r _ < "$GATE.go"; fi
+[[ -z "${EDIT:-}" ]] || { cp "$EDIT" "$EDIT.new"; mv "$EDIT.new" "$EDIT"; }
+mkdir -p "${o%/*}"; echo olean > "$o"
+LK
+chmod +x "$STUB/lake"
+export LAKE_LOG="$TMP/lake.log" PATH="$STUB:$PATH"
+
+A="$TMP/a"; B="$TMP/b"; new_lake_project "$A" v4.30.0 A 'def a := 1'
+gitq "$A" worktree add -q --detach "$B"
+mkfifo "$TMP/gate.running" "$TMP/gate.go" "$TMP/b.out"
+GATE="$TMP/gate" "$CLI" build "$A" >/dev/null 2>&1 &
+first=$!
+read -r _ < "$TMP/gate.running"
+"$CLI" build "$B" > "$TMP/b.out" 2>&1 &
+second=$!
+exec 5<"$TMP/b.out"; read -r _ <&5
+echo go > "$TMP/gate.go"
+cat <&5 >/dev/null; exec 5<&-
+wait "$first"; wait "$second"
+check "the second worktree starts from the first one's build" "cold $A
+warm $B" "$(cat "$LAKE_LOG")"
+
+# fresh_commit: move A to a new commit, cold. Its result is not stored yet.
+fresh_commit() {
+  echo "def a := $1" > "$A/Proj/A.lean"; gitq "$A" commit -qam "$1"; rm -rf "$A/.lake"
+  commit="$(git -C "$A" rev-parse HEAD)"
+}
+fresh_commit 2
+EDIT="$A/Proj/A.lean" "$CLI" build "$A" >/dev/null 2>&1
+check "a build whose sources were written meanwhile is not stored" "no" "$(haspub "$commit")"
+
+fresh_commit 3
+"$CLI" build "$A" Proj.A >/dev/null 2>&1
+gitq "$B" checkout -q --detach "$commit"; rm -rf "$B/.lake"
+rc=0; CLAUDE_BASH_MODE=foreground "$CLI" build "$B" >/dev/null 2>&1 || rc=$?
+check "a stored build of some targets leaves a full build cold" "75" "$rc"
+: > "$LAKE_LOG"; "$CLI" build --wait "$B" >/dev/null 2>&1
+check "a cold build starts from those targets"  "warm $B" "$(cat "$LAKE_LOG")"
+}
+
 group_shim() {
 new_cache
 STUB="$TMP/stub"; write_lake_stub "$STUB"
@@ -2062,7 +2170,7 @@ check "use still overlays with core.hooksPath set" "v4-30-0" "$(live_slug "$HP")
 # ------------------------------------------------------------------ runner ---
 # Groups are hermetic, so they run concurrently; their output is buffered and
 # replayed in declaration order so a parallel run reads like a serial one.
-SUITES=(review_regressions static deploy compat seal unuse overlay_reset overlay_pick overlay_file overlay_hooks overlay_uninst multiproj hookmono pinnedroot elanwire elancmds install slots noflock seed commithint greenguard store hostslot policy shim selfheal events verify)
+SUITES=(review_regressions static deploy compat seal unuse overlay_reset overlay_pick overlay_file overlay_hooks overlay_uninst multiproj hookmono pinnedroot elanwire elancmds install slots noflock seed commithint greenguard store hostslot policy runner sharing shim selfheal events verify)
 # Deferred to the nightly tier: end-to-end round-trips whose core behaviour a
 # fast-tier group already covers, and which the deploy gate should not pay for.
 # No whole group currently qualifies; see the `if slow ...` cases for the

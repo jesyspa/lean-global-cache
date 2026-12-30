@@ -310,10 +310,12 @@ caller does not own.
 
 `cmd_publish_build` requires a clean tree (`tree_clean_for_build`: no tracked
 changes and no untracked `.lean`, lakefile or toolchain file). It takes a build
-slot even for a warm build, runs `lake build`, and copies `lib` and `ir` to
-`$BUILDS/.incoming.*` without holding the store lock. It checks HEAD and
-cleanliness again after the build and after the copy. These checks do not isolate
-the build, so do not edit or build in that worktree meanwhile.
+slot even for a warm build (none with a build runner), runs `lake build`, and
+stores the result with
+`store_build`, which copies `lib` and `ir` to `$BUILDS/.incoming.*` without
+holding the store lock. It checks HEAD and cleanliness again after the build and
+after the copy. These checks do not isolate the build, so do not edit or build in
+that worktree meanwhile.
 
 It then takes the store lock exclusively and renames the snapshot into place. The
 previous entry stays as `<slug>.old` until the rename succeeds;
@@ -322,7 +324,9 @@ previous entry stays as `<slug>.old` until the rename succeeds;
 The manifest's `tree_clean` field records whether the build was **green**
 (`lake build` exited 0). A failed build is still stored, since its olean and
 trace pairs speed up the next build, but it never overwrites a green entry for
-the same commit.
+the same commit. `complete=0` marks a **partial** build, of chosen targets only.
+It is never green, and only `lock_cold_commit` seeds from it: a worktree seeded
+from it is still mostly cold, but would look warm to `is_cold_build`.
 
 ### Rotation
 
@@ -333,13 +337,15 @@ green exception stops a run of failed work-in-progress publishes from evicting
 the last build known to compile.
 
 It runs for one repository after `publish-build`, and for the whole store from
-`prune-builds`, which also removes `.incoming.*` leftovers older than a day.
+`prune-builds`, which also removes `.incoming.*` leftovers and `.building/` files
+older than a day.
 `use` runs `prune-builds` at most once a day, without waiting for the lock.
 
 ### `seed-build`
 
 `use` and `refresh` call `cmd_seed_build`, so a checkout that lands on a
-published commit seeds even when the overlay is current. It acts only on an exact
+published commit seeds even when the overlay is current. `build` calls it for a
+worktree without oleans. It acts only on an exact
 match of commit and toolchain, in an entry the caller owns with no group- or
 other-writable files.
 
@@ -361,11 +367,30 @@ The two kinds of file must be treated differently:
 `clean` removes `.lake/build` and leaves the overlay. It does nothing off a Lake
 project, so a script that recycles worktrees can always call it.
 
-### Publishing is explicit
+### Cold builds of one commit
 
-Nothing publishes automatically: commits are often intermediate states, and no
-git operation should pay for a build it did not ask for. `post-commit` calls
-`commit-hint`, which prints a reminder when the commit touched `*.lean`.
+Worktrees at the same commit often start a cold build together, and each would
+compile the same modules. `lock_cold_commit` lets one of them build at a time. It
+locks `$BUILDS/.building/<repo>.<commit>.<slug>.lock`, and a build that had to
+wait seeds from the entry the holder stored. A holder that stored nothing leaves
+the next waiter to build cold. Without `flock(1)` nothing waits.
+
+`run_cold_build` stores the holder's result with `store_build`. The build is an
+ordinary `lake build`, whose user may edit files while it runs, so `store_build`
+also refuses the result if any tracked file was written since the build started.
+A failure to store never fails the build. A worktree with uncommitted changes
+waits and seeds too, but does not keep the lock, because its result cannot be
+stored under the commit.
+
+A cold build waits before it takes a slot or enters the build runner, so waiters
+occupy neither. The wait has no limit: the kernel releases the lock when the
+holder exits.
+
+### No git operation builds
+
+Commits are often intermediate states, and no git operation should pay for a
+build it did not ask for. `post-commit` calls `commit-hint`, which prints a
+reminder to publish when the commit touched `*.lean`.
 
 ## Build slots
 
@@ -388,6 +413,24 @@ The holder keeps the slot on fd 8 until it exits and exports
 Under Linux's `fs.protected_regular`, opening another user's lock file in `/tmp`
 with `O_CREAT` fails. `acquire_build_slot` therefore opens an existing lock
 read-only, which `flock` accepts.
+
+### Build runner
+
+`BUILD_RUNNER` is a command prefix that replaces the slots, for a host with its
+own job scheduler. `through_runner` puts it in front of every `lake build`, warm
+ones included, since a scheduler can only account for the builds it sees. In
+`install` that is the final build; the downloads before it run directly.
+
+- The runner sees plain `lake build` arguments and the project as its current
+  directory, without git's hook variables, so it can recognize repeated builds.
+- It gets `CLAUDE_BASH_MODE=background` when `LEAN_CACHE_FORCE_WAIT` is set.
+- It gets `LEAN_CACHE_BUILD_SLOT_HELD`, so a build inside the build runs directly
+  instead of waiting for its parent.
+- Exit codes 75 and 125–127 mean that lake did not run. `publish-build` then
+  stores nothing, and on 75 `build` prints the command to run in the background.
+
+The foreground rule below still applies to cold builds, because a runner that
+starts a build at once does not make it shorter.
 
 ### Cold builds in a foreground agent call
 
@@ -433,12 +476,13 @@ dependency URL changed and tries to re-clone into the read-only cache.
 |---|---|---|---|
 | `lakes/.<slug>.lock` | exclusive | `install`, `uninstall` | 3600 s |
 | `$BUILDS/.store.lock` | shared | `seed-build` | 300 s |
-| `$BUILDS/.store.lock` | exclusive | `publish-build`, pruning | 300 s |
+| `$BUILDS/.store.lock` | exclusive | `store_build`, pruning | 300 s |
 
 `LEAN_CACHE_LOCK_WAIT` overrides both waits. These locks protect correctness, so
-unlike build slots they fail rather than degrade. They use fd 9: take them in a
-subshell (as `cmd_seed_build`, `cmd_publish_build` and `cmd_prune_builds` do) so
-they are released on return. Background helpers must close fds 8 and 9.
+unlike build slots and the lock on a cold commit (fd 7) they fail rather than
+degrade. They use fd 9: take them in a
+subshell (as `cmd_seed_build`, `store_build` and `cmd_prune_builds` do) so
+they are released on return. Background helpers must close fds 7, 8 and 9.
 
 Without `flock(1)` a lock is a `mkdir` directory (`<lock>.d`), always exclusive
 and removed by an `EXIT` trap, so **a new `EXIT` trap must call
@@ -457,7 +501,8 @@ newlines.
 | `use` | `slug auto_install` | an overlay is built |
 | `seed` | `hit repo commit slug` | seeding applies; `hit=0` means no stored build |
 | `publish` | `repo commit slug green secs` | a build finishes publishing, or loses to a stored green one |
-| `bail` | `where=build\|use` | exit 75 |
+| `bail` | `where=build\|use\|runner` | exit 75 |
+| `shared` | `wait` | a cold build waited for another worktree's build of its commit |
 | `slot` | `wait outcome` | a cold build had to wait, or gave up and ran unserialized |
 | `verify` | `fails warns ok` | each `verify` |
 

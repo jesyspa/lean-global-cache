@@ -24,10 +24,18 @@ BIN=/opt/lean-global-cache/bin/lean-cache      # where deploy.sh installs the CL
 # is $ROOT/elan.
 # ELAN_DIR=/opt/lean-global-cache/elan
 
-# 1 installs the `lake` shim next to BIN, so that bare `lake build` waits for a
-# build slot like `lean-cache build`. Users need BIN's directory ahead of
+# 1 installs the `lake` shim next to BIN, so that bare `lake build` is handled
+# like `lean-cache build`. Users need BIN's directory ahead of
 # elan's on PATH for the shim to take effect.
 INSTALL_LAKE_SHIM=1
+
+# Command prefix that every `lake build` runs through, warm builds included,
+# instead of cold builds waiting for a build slot. Use it to hand builds to a
+# job scheduler or to change their priority. It is split on spaces, runs the
+# command it is given in the current directory, and passes on its exit code, or
+# exits with 75 or 125-127 when it did not run the command. The default is
+# empty: no runner.
+# BUILD_RUNNER="nice -n 10"
 
 # Append-only event log that `lean-cache stats` reads. It defaults to
 # $ROOT/log; deploy.sh creates it so that each user can write only their own

@@ -2353,7 +2353,7 @@ build_published_at() {
 # True if a stored build dir holds a green (lake-exited-0) build.
 build_is_green() { # arg: build store dir
   local content
-  content="$(<"$1/.seed-manifest")" 2>/dev/null || return 1
+  { content="$(<"$1/.seed-manifest")"; } 2>/dev/null || return 1
   [[ $'\n'"$content"$'\n' == *$'\n'"tree_clean=1"$'\n'* ]]
 }
 
@@ -2462,7 +2462,7 @@ HOOK_SENTINEL="lean-cache-managed-hook"
 # should upgrade in place.
 hook_is_ours() {
   local content
-  content="$(<"$1")" 2>/dev/null || return 1
+  { content="$(<"$1")"; } 2>/dev/null || return 1
   [[ "$content" == *"$HOOK_SENTINEL"* || "$content" == *"Re-establish the .lake/packages overlay"* ]]
 }
 

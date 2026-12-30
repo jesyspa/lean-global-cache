@@ -1817,6 +1817,7 @@ mkdir -p "$VROOT/lakes/v9-1-0/packages/mathlib/.lake/build" \
          "$VROOT/lakes/v9-1-0/packages/batteries" "$VROOT/elan/bin"
 : > "$VROOT/lakes/v9-1-0/packages/mathlib/.lake/build/M.olean"
 : > "$VROOT/elan/bin/lean"
+ln -s ../mathlib "$VROOT/lakes/v9-1-0/packages/batteries/link"
 gitc "$VROOT/lakes/v9-1-0/packages/batteries" init -q
 gitc "$VROOT/lakes/v9-1-0/packages/batteries" config core.fileMode false
 chmod -R u=rwX,go=rX "$VROOT"  # the install baseline, so a loose umask can't fake a violation
@@ -1940,7 +1941,7 @@ check "verify FAIL names fix-perms as the remedy"  "yes" \
 
 LEAN_CACHE_ROOT="$VROOT" "$CLI" fix-perms >/dev/null 2>&1
 check "fix-perms cleared the group-writable bit" "no" \
-  "$(find "$VROOT/lakes" -perm -0020 -print -quit | grep -q . && echo yes || echo no)"
+  "$(find "$VROOT/lakes" ! -type l -perm -0020 -print -quit | grep -q . && echo yes || echo no)"
 rc=0; out="$(run_verify 2>&1)" || rc=$?
 check "verify green again after fix-perms"       "0" "$rc"
 
@@ -1948,7 +1949,7 @@ check "verify green again after fix-perms"       "0" "$rc"
 chmod g+w "$fpfile"
 LEAN_CACHE_ROOT="$VROOT" "$CLI" fix-perms v9.1.0 >/dev/null 2>&1
 check "fix-perms <version> cleaned the named version" "no" \
-  "$(find "$VROOT/lakes/v9-1-0" -perm -0020 -print -quit | grep -q . && echo yes || echo no)"
+  "$(find "$VROOT/lakes/v9-1-0" ! -type l -perm -0020 -print -quit | grep -q . && echo yes || echo no)"
 rc=0; LEAN_CACHE_ROOT="$VROOT" "$CLI" fix-perms v9.9.9 >/dev/null 2>&1 || rc=$?
 check "fix-perms of an uninstalled version fails"    "1" "$rc"
 }

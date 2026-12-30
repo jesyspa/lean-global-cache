@@ -1250,13 +1250,13 @@ cmd_verify() {
   local -a managed=("$LAKES")
   [[ "$CACHE_OWNS_ELAN" -eq 0 ]] || managed+=("$ELAN_HOME")
   local wpath
-  wpath="$(find "${managed[@]}" \( -perm -0020 -o -perm -0002 \) -print -quit 2>/dev/null || true)"
+  wpath="$(find "${managed[@]}" ! -type l \( -perm -0020 -o -perm -0002 \) -print -quit 2>/dev/null || true)"
   if [[ -n "$wpath" ]]; then fail "group/other-writable path under the cache: $wpath (run '$PROG fix-perms' to re-normalize)"
   else pass "no group/other-writable paths under ${managed[*]}"; fi
 
   local s
   for s in ${slugs[@]:+"${slugs[@]}"}; do
-    wpath="$(find "$LAKES/$s/packages" -perm -0200 -print -quit 2>/dev/null || true)"
+    wpath="$(find "$LAKES/$s/packages" ! -type l -perm -0200 -print -quit 2>/dev/null || true)"
     [[ -z "$wpath" ]] \
       || warn "$s: package tree is writable by its owner ($wpath)"
   done
@@ -2158,7 +2158,7 @@ cmd_seed_build() (
   local owner; owner="$(file_owner "$store" 2>/dev/null)"
   [[ "$owner" == "$ME" ]] || { log "build store $store not owned by $ME; skipping seed"; return 0; }
   local writable_path
-  writable_path="$(find "$store" \( -perm -0020 -o -perm -0002 \) -print -quit 2>/dev/null)"
+  writable_path="$(find "$store" ! -type l \( -perm -0020 -o -perm -0002 \) -print -quit 2>/dev/null)"
   if [[ -n "$writable_path" ]]; then
     log "build store $store has group/other-writable files; skipping seed"; return 0
   fi

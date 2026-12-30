@@ -56,6 +56,7 @@ already `OWNER` it only changes directory to `/`:
 | Command | Work done as `OWNER` |
 |---|---|
 | `install` | install a toolchain, run Mathlib's Lake code, publish packages |
+| `add-package` | run the named package's Lake code, publish it, record its URL |
 | `uninstall` | remove packages and toolchain |
 | `set-default-toolchain` | write elan's default toolchain |
 | `fix-filemode` | change Git configuration in cached repositories |
@@ -70,8 +71,9 @@ missing. An `install` of a version that is already present returns before it nee
 writable log path must not select code that runs as `OWNER`. This holds only if
 unprivileged users cannot replace any of the following: the installed CLI and its
 parent directories, the config file, the owner's shell and Git configuration, the
-command search directories (including `$ELAN_HOME/bin`), the toolchains, and
-Mathlib's release code. The config file is shell code. The owner account and
+command search directories (including `$ELAN_HOME/bin`), the toolchains,
+Mathlib's release code, `lakes/extra-packages`, and the release code of the
+packages it lists. The config file is shell code. The owner account and
 administrators are inside the trust boundary; consuming projects are outside it.
 
 Controls and their limits:
@@ -87,8 +89,14 @@ Controls and their limits:
   the config file it sources. The sudo policy must keep caller variables from
   selecting the owner's config or search paths, so inspect local `env_keep` rules
   and the owner account's config when granting access.
+- **`add-package` is the exception.** Its URL argument selects code that runs as
+  `OWNER`, now and in later installs, so permission to run it as `OWNER` is
+  permission to run anything as `OWNER`. A sudo rule that lets users run
+  `install` without a password must not cover `add-package`. `rev_is_tag`
+  applies to the package as it does to Mathlib, and the build uses that tag's
+  commit even if a branch of the same name appears after the check.
 - **Version argument.** `normalize_version` restricts its syntax, and
-  `mathlib_rev_is_tag` requires a tag in the fixed mathlib4 repository with no
+  `rev_is_tag` requires a tag in the fixed mathlib4 repository with no
   branch of the same name, because `lake update` runs that revision's lakefile.
   Lake resolves the name again afterwards, so the check does not pin a commit.
   Release tags and upstream code are trusted.
@@ -96,8 +104,8 @@ Controls and their limits:
   only to a regular, non-symlink file owned by the executing user. The check and
   the open are separate, so safety also depends on directory permissions. Log
   contents are parsed by `stats`, never executed.
-- **Build-slot lock files.** `install` opens them in a world-writable temporary
-  directory as `OWNER`, and creates a missing one with mode `0666`. Against a
+- **Build-slot lock files.** `install` and `add-package` open them in a world-writable temporary
+  directory as `OWNER`, and create a missing one with mode `0666`. Against a
   symlink planted at a free slot name this relies on the kernel's
   `fs.protected_symlinks`.
 - **Self-update.** The timer that `admin/setup-standalone.sh` installs
@@ -112,7 +120,7 @@ policy or file permissions.
 
 A project's `.lake/packages` links into the shared tree, and its own build goes
 to its `.lake/build`. `lake update`, `cache get` and the dependency build happen
-once, in `install`.
+once, in `install` or `add-package`.
 
 Lake does write into a package when the project's manifest disagrees with it. On
 a revision mismatch it runs `git fetch` and `git checkout` in the package
@@ -146,14 +154,16 @@ lock, then finds the version present and returns; `--force` rebuilds regardless.
 
 In the scratch project:
 
-1. `mathlib_rev_is_tag`, then `lake update mathlib`.
+1. `rev_is_tag` for Mathlib and for each URL in `lakes/extra-packages` (see
+   [Extra packages](#extra-packages)), then `lake update mathlib`.
 2. `lake exe cache get`. A nonzero exit is tolerated, because Lake's post-update
    hook may have fetched everything already.
 3. Abort unless Mathlib oleans exist.
 4. `lake build Mathlib` (plus `widgetJsAll` when ProofWidgets is present).
    `cache get` leaves outputs that Lake would otherwise try to write on a
    consumer's first build, into a read-only tree. A failure here is fatal.
-5. `ignore_filemode`, because sealing flips exec bits and Git would report local
+5. `build_extra_package` for each extra package that has the tag.
+6. `ignore_filemode`, because sealing flips exec bits and Git would report local
    changes. Then `seal_packages`, then the move into place.
 
 Replacing an existing tree uses `mv --exchange` (coreutils 9.5 or later), so that
@@ -163,6 +173,27 @@ short window with no tree.
 A nested install skips the slot when `LEAN_CACHE_BUILD_SLOT_HELD` is set. sudo's
 `env_reset` drops that variable, so a re-execed install can queue behind its
 caller's slot until `LEAN_CACHE_BUILD_WAIT` expires, then runs unserialized.
+
+## Extra packages
+
+`cmd_add_package` adds a package to an installed release under the version lock
+and a build slot. `lakes/extra-packages` lists the URLs added so far, one per
+line, for all releases; `install` reads it.
+
+`build_extra_package` serves both commands. It clones the package's tag `REV`
+and builds the clone as the root project, with the cached packages linked into
+its `.lake/packages`. It never runs `lake update`: `plan_overlay` must be able to
+link every git dependency in the package's own manifest, or the build is refused.
+So Lake has nothing to fetch or check out, and the cached packages keep their
+revisions. `add-package` also seals the installed tree before it builds.
+
+The finished checkout is sealed in the scratch directory and moved into the
+sealed `packages/`, whose top directory is writable only during that rename.
+
+A package that the release already holds must survive `install --force`: if its
+tag is gone or it does not build, the install fails and the old tree stays. For
+any other release, `install` reports the package and publishes without it,
+because every project on that release needs its Mathlib.
 
 ## `uninstall`
 
@@ -179,7 +210,8 @@ finishes a partial removal.
 ## Consumer overlay
 
 `.lake/packages` is a real, project-owned directory holding one symlink per
-shared package. Lake clones packages outside the shared set next to the links, so
+shared package, whether from Mathlib's closure or added with `add-package`. Lake
+clones packages outside the shared set next to the links, so
 projects with extra dependencies never conflict in the shared tree.
 
 `use` replaces a symlink at `.lake/packages` itself (or, with `--clean`, whatever
@@ -408,7 +440,7 @@ Queueing degrades rather than block work: after `LEAN_CACHE_BUILD_WAIT` seconds
 (default 3600), or without `flock(1)`, the build runs unserialized with a note.
 The holder keeps the slot on fd 8 until it exits and exports
 `LEAN_CACHE_BUILD_SLOT_HELD`, so that child builds use it instead of deadlocking.
-`install` and `publish-build` take slots too.
+`install`, `add-package` and `publish-build` take slots too.
 
 Under Linux's `fs.protected_regular`, opening another user's lock file in `/tmp`
 with `O_CREAT` fails. `acquire_build_slot` therefore opens an existing lock
@@ -419,7 +451,8 @@ read-only, which `flock` accepts.
 `BUILD_RUNNER` is a command prefix that replaces the slots, for a host with its
 own job scheduler. `through_runner` puts it in front of every `lake build`, warm
 ones included, since a scheduler can only account for the builds it sees. In
-`install` that is the final build; the downloads before it run directly.
+`install` those are the final Mathlib build and the builds of extra packages; the
+downloads before them run directly.
 
 - The runner sees plain `lake build` arguments and the project as its current
   directory, without git's hook variables, so it can recognize repeated builds.
@@ -474,7 +507,7 @@ dependency URL changed and tries to re-clone into the read-only cache.
 
 | Lock | Mode | Holders | Wait, then fail |
 |---|---|---|---|
-| `lakes/.<slug>.lock` | exclusive | `install`, `uninstall` | 3600 s |
+| `lakes/.<slug>.lock` | exclusive | `install`, `add-package`, `uninstall` | 3600 s |
 | `$BUILDS/.store.lock` | shared | `seed-build` | 300 s |
 | `$BUILDS/.store.lock` | exclusive | `store_build`, pruning | 300 s |
 

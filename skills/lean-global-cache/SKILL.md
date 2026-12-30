@@ -66,6 +66,11 @@ propose adding a sudo rule.
   worktree builds the same commit, then starts from its result. Exit code 75
   means "this build will not start or fit in a foreground call": re-run the last
   printed command in the background or with a long timeout.
+- **Share a package besides Mathlib's dependencies** (such as cslib): it needs a
+  tag named like the Lean release. Ask the user to run
+  `lean-cache add-package <version> <git-url>`, with the URL as the project's
+  `lake-manifest.json` spells it, because it runs that package's Lake code as
+  the cache owner.
 - **Change the Mathlib or toolchain version:** edit `lakefile` and
   `lean-toolchain`, then run `lean-cache unuse`, `lake update`,
   `lean-cache use` and `lean-cache status`. `lake update` needs writable

@@ -8,6 +8,8 @@
 #
 # Layout it manages (paths under the configured cache root):
 #   <root>/lakes/<slug>/packages/     per-version package cache
+#   <root>/lakes/extra-packages       git URLs, one per line, of the packages
+#                                     that installs add to Mathlib's closure
 #   <root>/elan/                      ELAN_HOME, unless ELAN_DIR names another
 #                                     or the cache is the default personal one
 # where <slug> is the toolchain version with dots->dashes, e.g. v4-30-0.
@@ -76,6 +78,7 @@ ME="$(id -un)"
 BIN="${LEAN_CACHE_BIN:-${BIN:-$SELF}}"
 
 LAKES="$ROOT/lakes"
+EXTRA_PACKAGES="$LAKES/extra-packages"
 # Toolchain store. A configured ROOT (a shared host) keeps toolchains under it,
 # so every user resolves the same owner-controlled elan. The default personal
 # cache reuses the caller's own elan rather than a second toolchain store.
@@ -323,6 +326,13 @@ Managing the cache
   install [--force] <version>
                         Download and build a Mathlib release into the cache.
                         --force rebuilds an installed one.
+                        Includes every package that add-package recorded and
+                        that has a tag for the release.
+  add-package <version> <git-url>
+                        Build a package's tag of the same version against an
+                        installed release and add it there, and record the URL
+                        for later installs. Every dependency that the package's
+                        manifest pins must be cached at that revision and URL.
   uninstall <version>   Remove a release.
   list                  Show installed releases and their sizes.
   set-default-toolchain <version>
@@ -400,8 +410,9 @@ toolchain_installed() { # arg: toolchain
 }
 
 # Print the git dependencies a Lake manifest pins, one "name<TAB>rev<TAB>url"
-# line each, then a "packagesDir<TAB>dir" line when the manifest records one.
-# Path dependencies are omitted. Returns 1 when the file is unreadable.
+# line each, then a "packagesDir<TAB>dir" and a "packageName<TAB>name" line when
+# the manifest records them. Path dependencies are omitted. Returns 1 when the
+# file is unreadable.
 manifest_git_revs() { # arg: lake-manifest.json
   [[ -r "$1" ]] || return 1
   awk '
@@ -421,6 +432,7 @@ manifest_git_revs() { # arg: lake-manifest.json
         i = j
         if (expect_key) { key[d] = v; expect_key = 0; continue }
         if (d == 1 && key[1] == "packagesDir") pdir = v
+        if (d == 1 && key[1] == "name") pname = v
         if (rec && d >= rec) {
           if (key[d] == "name") nm = v
           else if (key[d] == "rev") rv = v
@@ -444,7 +456,10 @@ manifest_git_revs() { # arg: lake-manifest.json
       }
     }
   }
-  END { if (pdir != "") print "packagesDir\t" pdir }' "$1"
+  END {
+    if (pdir != "") print "packagesDir\t" pdir
+    if (pname != "") print "packageName\t" pname
+  }' "$1"
 }
 
 # Print the commit checked out in the git repo at $1. Reads .git/HEAD directly
@@ -1387,6 +1402,14 @@ cmd_fix_perms() {
   [[ "$found" -eq 1 ]] || log "(no versions installed)"
 }
 
+# EXIT-trap body for commands that build in the scratch directory `build`:
+# remove it and release the version lock.
+_remove_build() {
+  unseal_tree "${build:-}"
+  rm -rf "${build:-}"
+  release_mutex
+}
+
 # EXIT-trap body for cmd_install: clean the temp build tree and log the install
 # event with ok reflecting the exit status, so a failed install (any `die`)
 # records ok=0. Reads the INSTALL_* globals cmd_install sets — the trap fires in
@@ -1394,8 +1417,7 @@ cmd_fix_perms() {
 # same reason `build` is a global).
 _install_exit() {
   local rc=$?
-  rm -rf "${build:-}"
-  release_mutex
+  _remove_build
   local ok=1; [[ "$rc" -eq 0 ]] || ok=0
   log_event install slug="${INSTALL_SLUG:-}" secs="$(( $(date +%s) - ${INSTALL_T0:-0} ))" \
     ok="$ok" forced="${INSTALL_FORCED:-0}"
@@ -1403,14 +1425,76 @@ _install_exit() {
 
 MATHLIB_URL="https://github.com/leanprover-community/mathlib4"
 
-# True when $1 names a tag in mathlib4 and no branch of the same name exists.
-# Exits when mathlib4's refs cannot be read.
-mathlib_rev_is_tag() { # arg: rev
+# True when $2 names a tag in the git repository at $1 and no branch of the same
+# name exists. Exits when the repository's refs cannot be read.
+rev_is_tag() { # args: url rev
   local refs
-  refs="$(git ls-remote --tags --heads "$MATHLIB_URL" "$1")" \
-    || die "git ls-remote $MATHLIB_URL failed while checking $1"
-  [[ $'\n'"$refs"$'\n' == *$'\t'"refs/tags/$1"$'\n'* ]] || return 1
-  [[ $'\n'"$refs"$'\n' != *$'\t'"refs/heads/$1"$'\n'* ]]
+  refs="$(git ls-remote --tags --heads -- "$1" "$2")" \
+    || die "git ls-remote $1 failed while checking $2"
+  [[ $'\n'"$refs"$'\n' == *$'\t'"refs/tags/$2"$'\n'* ]] || return 1
+  [[ $'\n'"$refs"$'\n' != *$'\t'"refs/heads/$2"$'\n'* ]]
+}
+
+# Remove what an interrupted install or add-package of version $SLUG left
+# behind. Call with the version lock held.
+clear_install_scratch() {
+  local scratch dest; dest="$(dest_for "$SLUG")"
+  for scratch in "$LAKES"/.build."$SLUG".* "$dest"/.packages.incoming.* "$dest"/.packages.old.*; do
+    [[ -e "$scratch" ]] || continue
+    unseal_tree "$scratch"; rm -rf "$scratch"
+  done
+}
+
+# Print the name of the package in $1 whose origin is $2, or return 1.
+package_from_url() { # args: packages-dir url
+  local repo
+  for repo in "$1"/*/; do
+    [[ "$(git config --file "$repo/.git/config" --get remote.origin.url 2>/dev/null)" == "$2" ]] || continue
+    repo="${repo%/}"; printf '%s' "${repo##*/}"
+    return 0
+  done
+  return 1
+}
+
+# Clone tag $REV of the package at $1, build its default targets as OWNER with
+# the packages in $2 linked as its dependencies, and move the built checkout to
+# $3/<package name>. Check the tag with rev_is_tag first. Exits without building
+# when the package is for another toolchain or pins a dependency that $2 does
+# not hold at the same revision and URL, because Lake would then fetch or check
+# out another one. Needs the scratch directory `build`.
+build_extra_package() { # args: url packages-dir target-dir
+  local url="$1" shared="$2" target="$3" src="$build/extra" toolchain dep value name="" olean
+  log "cloning $url at $REV"
+  rm -rf "$src"
+  git clone --quiet --no-checkout -- "$url" "$src" || die "git clone $url failed"
+  git -C "$src" checkout --quiet --detach "refs/tags/$REV" \
+    || die "git checkout of tag $REV failed in the clone of $url"
+  toolchain="$(cat "$src/lean-toolchain")" || die "$url at $REV has no readable lean-toolchain"
+  [[ "$toolchain" == "$TOOLCHAIN" ]] \
+    || die "$url at $REV is for toolchain '$toolchain', not $TOOLCHAIN"
+
+  plan_overlay "$src" "$shared"
+  mkdir -p "$src/.lake/packages"
+  while IFS=$'\t' read -r dep value _; do
+    case "$dep" in
+      packagesDir) ;;
+      packageName) name="$value" ;;
+      *)
+        index_of_key "$dep" ${PLAN_LINK[@]:+"${PLAN_LINK[@]}"} >/dev/null \
+          || die "$url at $REV pins $dep at ${value:0:12}, which $shared does not hold${PLAN_NOTES[*]:+ (${PLAN_NOTES[*]})}"
+        ln -s "$shared/$dep" "$src/.lake/packages/$dep" ;;
+    esac
+  done < <(manifest_git_revs "$src/lake-manifest.json")
+  [[ -n "$name" ]] || die "$url at $REV has no lake-manifest.json that names the package"
+  [[ ! -e "$shared/$name" ]] || die "$shared already holds a package named $name"
+
+  log "building $name $REV: lake build (may take minutes)"
+  ( cd "$src" && LEAN_CACHE_FORCE_WAIT=1 through_runner lake build ) \
+    || die "lake build of $name $REV failed"
+  olean="$(find "$src/.lake/build" -name '*.olean' -print -quit 2>/dev/null || true)"
+  [[ -n "$olean" ]] || die "lake build of $name $REV left no oleans under .lake/build"
+  rm -rf "$src/.lake/packages"
+  mv "$src" "$target/$name"
 }
 
 cmd_install() {
@@ -1448,15 +1532,7 @@ cmd_install() {
     return 0
   fi
 
-  # Clear stale build dirs and half-published trees from a previously-interrupted
-  # install of this version (safe under the lock — only this slug's scratch dirs
-  # are touched; the live $pkgs is never matched by these globs).
-  rm -rf "$LAKES"/.build."$SLUG".* 2>/dev/null || true
-  local scratch
-  for scratch in "$dest"/.packages.incoming.* "$dest"/.packages.old.*; do
-    [[ -e "$scratch" ]] || continue
-    unseal_tree "$scratch"; rm -rf "$scratch"
-  done
+  clear_install_scratch
 
   # The install-time replay build (lake build Mathlib widgetJsAll) is a cold
   # from-scratch build — as thrash-prone as any `lean-cache build`, and reached
@@ -1499,8 +1575,22 @@ EOF
   # `lake update` runs mathlib's lakefile as OWNER, so the rev must be one of
   # mathlib's release tags. Lake would also resolve a branch of that name, and
   # many contributors can push branches to mathlib4.
-  mathlib_rev_is_tag "$REV" \
+  rev_is_tag "$MATHLIB_URL" "$REV" \
     || die "$REV is not a mathlib release tag (or a branch shares its name) — refusing to build it as $OWNER"
+
+  local url
+  local -a extras=()
+  if [[ -f "$EXTRA_PACKAGES" ]]; then
+    while IFS= read -r url <&3; do
+      if rev_is_tag "$url" "$REV"; then
+        extras+=("$url")
+      elif package_from_url "$pkgs" "$url" >/dev/null; then
+        die "$REV is not a release tag of $url (or a branch shares its name), and the installed $TCVER holds that package"
+      else
+        log "leaving out $url: $REV is not a release tag there (or a branch shares its name)"
+      fi
+    done 3< "$EXTRA_PACKAGES"
+  fi
 
   log "resolving mathlib $REV and its dependency closure (lake update)"
   ( cd "$build" && lake update mathlib )
@@ -1541,6 +1631,16 @@ EOF
   ( cd "$build" && LEAN_CACHE_FORCE_WAIT=1 through_runner lake build "${targets[@]}" ) \
     || die "lake build failed — aborting so the cache is not published half-built"
 
+  for url in ${extras[@]:+"${extras[@]}"}; do
+    ( build_extra_package "$url" "$build/.lake/packages" "$build/.lake/packages" ) && continue
+    if package_from_url "$pkgs" "$url" >/dev/null; then
+      die "$url could not be rebuilt for $TCVER — aborting so the installed tree keeps it"
+    fi
+    # Best-effort for a package this release did not hold: every project on the
+    # release needs its Mathlib, and add-package can add the package later.
+    log "leaving out $url: it could not be built for $TCVER"
+  done
+
   log "publishing to $pkgs"
   mkdir -p "$dest"
   local incoming="$dest/.packages.incoming.$$"
@@ -1576,6 +1676,44 @@ EOF
   # Leave the EXIT trap set: it fires at process exit with rc=0 and logs the
   # install event (ok=1). $build is already gone, so its rm -rf is a harmless
   # no-op.
+}
+
+# Add the package at a git URL to an installed release without touching the
+# packages already there: build its tag of the same version against them,
+# publish it sealed beside them, and record the URL in EXTRA_PACKAGES, from
+# which later installs include it. Does nothing when the release holds it.
+cmd_add_package() {
+  [[ $# -eq 2 ]] || usage
+  normalize_version "$1"
+  local url="$2" pkgs name ready; pkgs="$(packages_for "$SLUG")"
+  [[ -d "$pkgs" ]] || die "version $TCVER is not installed (no $pkgs)"
+  if name="$(package_from_url "$pkgs" "$url")"; then
+    log "$TCVER already holds $name from $url (nothing to do)"
+    return 0
+  fi
+  require_owner add-package "$1" "$url"
+  umask 022
+  lock_version || return 1
+  clear_install_scratch
+  rev_is_tag "$url" "$REV" \
+    || die "$REV is not a release tag of $url (or a branch shares its name) — refusing to build it as $OWNER"
+  acquire_build_slot "$PROG add-package $TCVER"
+
+  build="$(mktemp -d "$LAKES/.build.$SLUG.XXXXXX")"
+  trap _remove_build EXIT
+  ready="$build/ready"
+  mkdir "$ready"
+  seal_packages "$pkgs"
+  build_extra_package "$url" "$pkgs" "$ready"
+  name="$(package_from_url "$ready" "$url")"
+  ignore_filemode "$ready"
+  seal_packages "$ready"
+
+  grep -qxF -- "$url" "$EXTRA_PACKAGES" 2>/dev/null || printf '%s\n' "$url" >> "$EXTRA_PACKAGES"
+  chmod u+w "$pkgs" "$ready" "$ready/$name"
+  mv "$ready/$name" "$pkgs/$name"
+  chmod u-w "$pkgs/$name" "$pkgs"
+  log "added $name $REV to $pkgs"
 }
 
 cmd_uninstall() {
@@ -1698,10 +1836,10 @@ run_on_subprojects() { # args: dir cmd_fn
 }
 
 # Build an overlay: .lake/packages is a real directory holding one symlink per
-# shared package, leaving the project free to add its own extra packages
-# alongside (lake writes those as real dirs). This keeps the shared cache
-# read-only while letting projects carry deps beyond mathlib's closure — with
-# no risk of cross-project rev conflicts in the shared tree.
+# shared package: Mathlib's closure and whatever `add-package` added, each only
+# at the revision and URL the project pins. Lake writes every other package
+# alongside as a real dir, so a project can carry deps the cache does not hold,
+# with no risk of cross-project rev conflicts in the shared tree.
 cmd_use() {
   # Suppress the overlay hooks for any git command we run while overlaying, so a
   # re-overlay can never recurse back into itself through a ref update.
@@ -2627,6 +2765,7 @@ cmd_stats() {
 cmd="$1"; shift
 case "$cmd" in
   install)   cmd_install   "$@" ;;
+  add-package) cmd_add_package "$@" ;;
   uninstall) cmd_uninstall "$@" ;;
   set-default-toolchain) cmd_set_default "$@" ;;
   link)      cmd_link      "$@" ;;

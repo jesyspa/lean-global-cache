@@ -139,12 +139,13 @@ LK
 
 # install checks mathlib's refs with `git ls-remote` before building. This stub
 # answers that offline: every requested rev is a tag, and also a branch when
-# LSREMOTE_BRANCH=1. Any other git call goes to the real git.
+# LSREMOTE_BRANCH=1. Any other git call, including ls-remote of a fixture
+# repository, goes to the real git.
 write_git_stub() { # write_git_stub <dir>  (caller uses $1/git)
   mkdir -p "$1"
   cat > "$1/git" <<GS
 #!/usr/bin/env bash
-if [[ "\$1" == ls-remote ]]; then
+if [[ "\$1" == ls-remote && "\$*" == */mathlib4\ * ]]; then
   rev="\${!#}"
   printf '0000000000000000000000000000000000000001\trefs/tags/%s\n' "\$rev"
   [[ "\${LSREMOTE_BRANCH:-0}" == 1 ]] && printf '0000000000000000000000000000000000000002\trefs/heads/%s\n' "\$rev"
@@ -2167,10 +2168,88 @@ check "use writes no hook into .git/hooks"     "no" "$([[ -e "$HP/.git/hooks/pos
 check "use still overlays with core.hooksPath set" "v4-30-0" "$(live_slug "$HP")"
 }
 
+group_extra() {
+new_cache
+echo "== extra packages (hermetic) =="
+XSTUB="$TMP/xstub"; mkdir -p "$XSTUB"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$XSTUB/elan"
+# Every fabricated mathlib has the same commit, so one extra package's manifest
+# can pin the mathlib of every release here.
+cat > "$XSTUB/lake" <<'LK'
+#!/usr/bin/env bash
+echo "lake $* in ${PWD##*/}" >> "$LAKE_LOG"
+if [[ "$1 $2" == "update mathlib" ]]; then
+  mkdir -p .lake/packages/mathlib/.lake/build/lib; cd .lake/packages/mathlib
+  echo OLE > .lake/build/lib/M.olean
+  export GIT_AUTHOR_DATE='2026-01-01T00:00:00Z' GIT_COMMITTER_DATE='2026-01-01T00:00:00Z'
+  git init -q; printf '.lake/\n' > .gitignore; git add .gitignore
+  git -c user.name=t -c user.email=t@t commit -qm v; git checkout -q --detach
+  git remote add origin https://example.invalid/mathlib
+elif [[ "$*" == build ]]; then
+  [[ -f .lake/packages/mathlib/.lake/build/lib/M.olean ]] || exit 1
+  mkdir -p .lake/build/lib; echo EXTRA > .lake/build/lib/X.olean
+  exit "${EXTRA_RC:-0}"
+fi
+exit 0
+LK
+chmod +x "$XSTUB/elan" "$XSTUB/lake"; write_git_stub "$XSTUB"
+xcli() { PATH="$XSTUB:$PATH" LAKE_LOG="$TMP/x.log" "$CLI" "$@" >/dev/null 2>&1; }
+XL="$TMP/cache/lakes"; XP="$XL/v4-70-0/packages"
+xcli install 4.70.0
+
+XU="$TMP/upstream"; mkdir -p "$XU"; gitq "$XU" init -q
+xtag() { # xtag <version> <mathlib rev>: release the extra package for a version
+  printf 'leanprover/lean4:v%s\n' "$1" > "$XU/lean-toolchain"
+  printf '{"packages": [{"url": "https://example.invalid/mathlib", "type": "git", "rev": "%s", "name": "mathlib"}], "name": "extra"}\n' "$2" > "$XU/lake-manifest.json"
+  gitq "$XU" add -A; gitq "$XU" commit -qm "v$1"; gitq "$XU" tag "v$1"
+}
+ML="$(cat "$XP/mathlib/.git/HEAD")"
+xtag 4.70.0 "$ML"; xtag 4.71.0 "$ML"; xtag 4.31.0 "$ML"; xtag 4.73.0 "$ML"
+gitq "$XU" branch v4.73.0
+
+: > "$TMP/x.log"; before="$(inode "$XP/mathlib")"
+rc=0; xcli add-package 4.70.0 "$XU" || rc=$?
+check "add-package publishes the tag's checkout with its build" "0:$(gitq "$XU" rev-parse 'v4.70.0^{commit}'):EXTRA" \
+  "$rc:$(cat "$XP/extra/.git/HEAD"):$(cat "$XP/extra/.lake/build/lib/X.olean")"
+check "add-package only builds the package"          "lake build in extra" "$(cat "$TMP/x.log")"
+check "add-package keeps the cached mathlib"         "$before:$ML" "$(inode "$XP/mathlib"):$(cat "$XP/mathlib/.git/HEAD")"
+check "add-package leaves the tree sealed"           "" "$(find "$XP" -perm -0200 -print -quit)"
+check "add-package leaves no scratch"                "" "$(find "$XL" -name '.build.*' -print -quit)"
+XC="$TMP/xproj"; new_lake_project "$XC" v4.70.0 A 'def a := 1'
+printf '{"packages": [{"url": "https://example.invalid/mathlib", "type": "git", "rev": "%s", "name": "mathlib"}, {"url": "%s", "type": "git", "rev": "%s", "name": "extra"}], "name": "p"}\n' \
+  "$ML" "$XU" "$(cat "$XP/extra/.git/HEAD")" > "$XC/lake-manifest.json"
+xcli use "$XC"
+check "use links the added package"                  "$XP/extra" "$(readlink "$XC/.lake/packages/extra")"
+
+rc=0; xcli install --force 4.70.0 || rc=$?
+check "install --force keeps the package"            "0:no:yes" \
+  "$rc:$([[ "$(inode "$XP/mathlib")" == "$before" ]] && echo yes || echo no):$(has_dir "$XP/extra/.lake/build")"
+before="$(inode "$XP/mathlib")"
+rc=0; EXTRA_RC=1 xcli install --force 4.70.0 || rc=$?
+check "install --force keeps the old tree when the package fails to build" "1:$before:yes" \
+  "$rc:$(inode "$XP/mathlib"):$(has_dir "$XP/extra")"
+
+rc=0; xcli install 4.71.0 || rc=$?
+check "a new release includes the package"           "0:yes" "$rc:$(has_dir "$XL/v4-71-0/packages/extra/.lake/build")"
+rc=0; xcli install 4.72.0 || rc=$?
+check "a release that the package has no tag for installs without it" "0:yes:no" \
+  "$rc:$(has_dir "$XL/v4-72-0/packages/mathlib"):$(has_dir "$XL/v4-72-0/packages/extra")"
+rc=0; xcli install 4.73.0 || rc=$?
+check "a release whose package tag is also a branch installs without it" "0:yes:no" \
+  "$rc:$(has_dir "$XL/v4-73-0/packages/mathlib"):$(has_dir "$XL/v4-73-0/packages/extra")"
+
+: > "$TMP/x.log"
+rc=0; xcli add-package 4.73.0 "$XU" || rc=$?
+check "add-package refuses a tag that is also a branch" "1:no" "$rc:$(has_dir "$XL/v4-73-0/packages/extra")"
+rc=0; xcli add-package 4.31.0 "$XU" || rc=$?
+check "add-package refuses a package pinning another mathlib" "1:no" "$rc:$(has_dir "$XL/v4-31-0/packages/extra")"
+check "a refused package runs no Lake code"          "" "$(cat "$TMP/x.log")"
+}
+
 # ------------------------------------------------------------------ runner ---
 # Groups are hermetic, so they run concurrently; their output is buffered and
 # replayed in declaration order so a parallel run reads like a serial one.
-SUITES=(review_regressions static deploy compat seal unuse overlay_reset overlay_pick overlay_file overlay_hooks overlay_uninst multiproj hookmono pinnedroot elanwire elancmds install slots noflock seed commithint greenguard store hostslot policy runner sharing shim selfheal events verify)
+SUITES=(review_regressions static deploy compat seal extra unuse overlay_reset overlay_pick overlay_file overlay_hooks overlay_uninst multiproj hookmono pinnedroot elanwire elancmds install slots noflock seed commithint greenguard store hostslot policy runner sharing shim selfheal events verify)
 # Deferred to the nightly tier: end-to-end round-trips whose core behaviour a
 # fast-tier group already covers, and which the deploy gate should not pay for.
 # No whole group currently qualifies; see the `if slow ...` cases for the

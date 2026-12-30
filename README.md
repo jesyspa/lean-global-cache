@@ -21,6 +21,7 @@ still writes only inside its own worktree:
 | | Where it lives | Shared? |
 |---|---|---|
 | Mathlib and its dependencies (sources and oleans) | `<root>/lakes/<version>/packages/`, read-only | yes, by symlink, when the revisions match |
+| Packages added with `add-package`, such as cslib | the same directory, read-only | yes, on the same condition |
 | Lean toolchains | your elan, or `<root>/elan` on a shared host | yes, as elan already does |
 | The project's own build (`.lake/build`) | each worktree | no, but it can start from a stored build of the same commit |
 | Packages the cache does not hold, or pins at other revisions | each worktree, cloned by Lake | no |
@@ -86,7 +87,32 @@ dependencies differ.
 needs a version another `use` is installing waits for that install and then
 reuses it. Many worktrees can restore stored builds at once; publishing and
 pruning lock the store briefly. An interrupted install leaves only scratch
-directories, which the next install removes.
+directories, which the next install of that release removes.
+
+## Sharing more than Mathlib
+
+`lean-cache add-package <version> <git-url>` adds one more package to an
+installed release, for example:
+
+```bash
+lean-cache add-package 4.37.0 https://github.com/leanprover/cslib
+```
+
+It builds the package's tag of the same version (`v4.37.0`) against the cached
+Mathlib, which is neither downloaded nor rebuilt. It refuses a package whose
+`lake-manifest.json` pins a dependency that the release does not hold at that
+revision and URL. The package's Lake code runs as the cache owner, so add only
+repositories you trust with the cache.
+
+The URL is recorded in `<root>/lakes/extra-packages`. `install` then includes
+the package in every new release for which it has a tag, and `install --force`
+keeps it. If a new release's copy does not build, `install` says so and leaves
+it out. To stop including a package, delete its line as the cache owner.
+
+A project links the package when its manifest gives the URL exactly as you
+passed it; a trailing `.git` makes it a different URL. A project that already
+has its own copy keeps it until you remove `.lake/packages/<name>` and run
+`lean-cache use`.
 
 ## When to use it
 
@@ -189,6 +215,7 @@ or later, because `use` adds a wildcard `safe.directory` entry.
 | `build [--wait] [path]` | run `lake build` under the build-slot queue |
 | `clean [path]` | remove `.lake/build` |
 | `install <version>` / `uninstall <version>` | add or remove a Mathlib release |
+| `add-package <version> <git-url>` | add another package to an installed release and to later installs |
 | `list` | show installed versions and their sizes |
 | `check-env` | check how your toolchain and git are set up for the cache |
 | `verify` | check that the cache is complete, read-only and owned by `OWNER`; exits 1 on a failure |

@@ -328,12 +328,13 @@ whole project, even when a sibling has already built the same commit.
 ### The build store
 
 ```
-<BUILDS>/<repo>-v2-<hash>/<commit-sha>/<slug>/{lib,ir,.seed-manifest}
+<BUILDS>/<repo>-v2-<hash>/<commit-sha>/<slug>/{lib,ir,.seed-manifest,.last-used}
 ```
 
 The hash covers the shared git directory and the project's path inside the
-repository, so linked worktrees share entries and sibling projects do not. Files
-are mode `444`, directories `755`.
+repository, so linked worktrees share entries and sibling projects do not. Build
+files are mode `444`, directories `755`. The modification time of `.last-used`
+is when a worktree last seeded from the entry.
 
 The store is **per user**, unlike the package cache. Build snapshots are
 reproducible and never mutated, and a separate cache owner could not read the
@@ -365,10 +366,23 @@ from it is still mostly cold, but would look warm to `is_cold_build`.
 ### Rotation
 
 `prune_builds_under` keeps, per project and toolchain, the newest entry and the
-newest green entry for as long as the store exists, and removes others published
-more than `BUILD_KEEP_DAYS` ago. Newest means publish time, not git history. The
-green exception stops a run of failed work-in-progress publishes from evicting
-the last build known to compile.
+newest green entry for as long as the store exists. Newest means publish time,
+not git history. The green exception stops a run of failed work-in-progress
+publishes from evicting the last build known to compile.
+
+Any other entry stays only while it is among the `BUILD_KEEP_COUNT` (6) most
+recently used of its project and toolchain, and was used in the last
+`BUILD_KEEP_DAYS` (7) days. Publishing and seeding both count as use. So a
+project holds at most `BUILD_KEEP_COUNT` + 2 entries per toolchain, however many
+commits are built.
+
+The order is by use because seeding needs an exact commit: worktrees keep
+starting from a few base commits, while the build of an intermediate commit is
+rarely used after the next one. Ordering by publish time would let a run of
+intermediate commits evict the base that new worktrees start from.
+
+Pruning holds the store lock exclusively and `seed-build` reads under the shared
+lock, so no entry disappears while it is being copied.
 
 It runs for one repository after `publish-build`, and for the whole store from
 `prune-builds`, which also removes `.incoming.*` leftovers and `.building/` files

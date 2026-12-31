@@ -107,9 +107,11 @@ PATH="$ELAN_HOME/bin:$PATH"
 # LEAN_CACHE_BUILDS (or BUILDS in the config file).
 BUILDS="${LEAN_CACHE_BUILDS:-${BUILDS:-${XDG_CACHE_HOME:-$HOME/.cache}/lean-global-cache/builds}}"
 
-# Rotation window: the newest build per (repo, project, toolchain) is
-# kept indefinitely (it is "latest main"); any other build published more than
-# this many days ago is pruned. Override with LEAN_CACHE_BUILD_KEEP_DAYS.
+# Rotation limits per (repo, project, toolchain): besides the newest build and
+# the newest green one, which always stay, only the BUILD_KEEP_COUNT most recently
+# used builds stay, and only while used within BUILD_KEEP_DAYS days. Override with
+# LEAN_CACHE_BUILD_KEEP_COUNT and LEAN_CACHE_BUILD_KEEP_DAYS.
+BUILD_KEEP_COUNT="${LEAN_CACHE_BUILD_KEEP_COUNT:-${BUILD_KEEP_COUNT:-6}}"
 BUILD_KEEP_DAYS="${LEAN_CACHE_BUILD_KEEP_DAYS:-${BUILD_KEEP_DAYS:-7}}"
 
 # Append-only event log (telemetry for the warm-build machinery). The dir is
@@ -316,9 +318,10 @@ Builds
                         commit, if there is one.
   clean [path]          Remove .lake/build.
   prune-builds [--keep-days N]
-                        Keep the newest stored build per repository, project
-                        and toolchain, and drop other builds older than N days
-                        (default $BUILD_KEEP_DAYS).
+                        Per repository, project and toolchain, keep the newest
+                        stored build, the newest green one, and the
+                        $BUILD_KEEP_COUNT most recently used ones that were used
+                        within N days (default $BUILD_KEEP_DAYS). Drop the rest.
   slots                 Show which build slots are free and who holds the
                         others.
 
@@ -2180,6 +2183,9 @@ cmd_seed_build() (
   rm -rf "$proj/.lake/build/lib" "$proj/.lake/build/ir" || return 1
   mv "$stage/lib" "$proj/.lake/build/lib" || return 1
   mv "$stage/ir" "$proj/.lake/build/ir" || return 1
+  # Best-effort: the worktree is seeded either way, and an unrecorded use only
+  # makes pruning treat the entry as older.
+  ( umask 022; : > "$store/.last-used" ) || log "could not record the use of $store"
   log_event seed hit=1 repo="$_RI" commit="${commit:0:12}" slug="$SLUG"
   log "seeded warm build for $TCVER @ ${commit:0:12} into $proj/.lake/build"
 )
@@ -2326,8 +2332,6 @@ store_build() ( # args: proj commit green|non-green|partial start [stamp file]
   log_event publish repo="$rid" commit="${commit:0:12}" slug="$SLUG" green="$green" secs=$(( $(date +%s) - pub_t0 ))
   log "published $result build for $TCVER @ ${commit:0:12} -> $store"
 
-  # Rotate this repo's store: the build just published is now "latest" and is
-  # kept; older non-latest builds past the window are dropped.
   prune_builds_under "$BUILDS/$rid" "$BUILD_KEEP_DAYS" || true
 )
 
@@ -2364,12 +2368,18 @@ build_is_partial() { # arg: build store dir
   grep -qx 'complete=0' "$1/.seed-manifest" 2>/dev/null
 }
 
-# Rotate one repo's store dir ($BUILDS/<repo>): keep the newest build per slug
-# (toolchain) AND the newest green build per slug indefinitely; remove any other
-# build published more than keep_days ago. Protecting the newest green build
-# keeps a stream of non-green WIP publishes from washing out the newest
-# attestation that the commit compiles. A build dir is <repo>/<commit>/<slug>.
-prune_builds_under() {
+# Epoch at which a worktree last started from a stored build, or at which it was
+# published if none has.
+build_last_used() { # args: build-store-dir published-at
+  file_mtime "$1/.last-used" 2>/dev/null || printf '%s' "$2"
+}
+
+# Rotate one repo's store dir ($BUILDS/<repo>). Per slug (toolchain), the newest
+# build and the newest green build always stay. Any other build stays only while
+# it is among the BUILD_KEEP_COUNT most recently used and was used within
+# keep_days. A build dir is <repo>/<commit>/<slug>. The caller holds the store
+# lock exclusively.
+prune_builds_under() { # args: repo-store-dir keep-days
   local repo="$1" keep_days="$2"
   [[ -d "$repo" ]] || return 0
   local backup
@@ -2378,53 +2388,40 @@ prune_builds_under() {
     recover_build_store "${backup%.old}" || return 1
   done
   local now cutoff; now="$(date +%s)"; cutoff=$(( now - keep_days * 86400 ))
-  # bash 3.2 has no associative arrays; each map below is a pair of parallel
-  # "keys"/"vals" arrays walked via index_of_key.
-  local -a latest_keys=() latest_vals=() latest_green_keys=() latest_green_vals=()
-  local -a ts_of_keys=() ts_of_vals=() green_of_keys=()
-  local d slug ts idx latest_ts latest_green_ts
-  # One traversal, candidate dirs kept in order: compute (and cache) each dir's
-  # publish time and green status once, tracking the newest-per-slug and
-  # newest-green-per-slug times as we go — pass 2 below reuses this instead of
-  # re-walking the tree and re-parsing every .seed-manifest a second time.
-  local -a dirs=()
+  local d slug ts used green idx entries=""
   while IFS= read -r -d '' d; do
     case "$d" in *.incoming.*|*.old) continue ;; esac
     [[ -e "$d/.seed-manifest" || -d "$d/lib" ]] || continue
-    dirs+=("$d")
-    slug="${d##*/}"; ts="$(build_published_at "$d")"
-    ts_of_keys+=("$d"); ts_of_vals+=("$ts")
-    if idx="$(index_of_key "$slug" ${latest_keys[@]:+"${latest_keys[@]}"})"; then
-      [[ "$ts" -gt "${latest_vals[$idx]}" ]] && latest_vals[$idx]="$ts"
-    else
-      latest_keys+=("$slug"); latest_vals+=("$ts")
-    fi
-    if build_is_green "$d"; then
-      green_of_keys+=("$d")
-      if idx="$(index_of_key "$slug" ${latest_green_keys[@]:+"${latest_green_keys[@]}"})"; then
-        [[ "$ts" -gt "${latest_green_vals[$idx]}" ]] && latest_green_vals[$idx]="$ts"
-      else
-        latest_green_keys+=("$slug"); latest_green_vals+=("$ts")
-      fi
-    fi
+    ts="$(build_published_at "$d")"; used="$(build_last_used "$d" "$ts")"
+    green=0; ! build_is_green "$d" || green=1
+    entries+="$used"$'\t'"$ts"$'\t'"$green"$'\t'"$d"$'\n'
   done < <(find "$repo" -mindepth 2 -maxdepth 2 -type d -print0 2>/dev/null)
-  # Pass 2: drop builds that are neither newest-per-slug nor newest-green-per-slug
-  # and are older than the window.
-  for d in ${dirs[@]:+"${dirs[@]}"}; do
+
+  local -a seen=() seen_green=() protected=()
+  while IFS=$'\t' read -r used ts green d; do
+    [[ -n "$d" ]] || continue
     slug="${d##*/}"
-    idx="$(index_of_key "$d" ${ts_of_keys[@]:+"${ts_of_keys[@]}"})"; ts="${ts_of_vals[$idx]}"
-    idx="$(index_of_key "$slug" ${latest_keys[@]:+"${latest_keys[@]}"})" && latest_ts="${latest_vals[$idx]}" || latest_ts=0
-    [[ "$ts" -eq "$latest_ts" ]] && continue   # newest per slug: keep
-    idx="$(index_of_key "$slug" ${latest_green_keys[@]:+"${latest_green_keys[@]}"})" && latest_green_ts="${latest_green_vals[$idx]}" || latest_green_ts=0
-    if [[ "$ts" -eq "$latest_green_ts" ]] && index_of_key "$d" ${green_of_keys[@]:+"${green_of_keys[@]}"} >/dev/null; then
-      continue                                          # newest green per slug: keep
+    if ! index_of_key "$slug" ${seen[@]:+"${seen[@]}"} >/dev/null; then
+      seen+=("$slug"); protected+=("$d")
     fi
-    [[ "$ts" -lt "$cutoff" ]] || continue               # within window: keep
-    local repo_base="${d%/*}"; repo_base="${repo_base##*/}"
-    log "pruning stale build $repo_base/$slug (~$(( (now - ts) / 86400 ))d old)"
+    if [[ "$green" -eq 1 ]] && ! index_of_key "$slug" ${seen_green[@]:+"${seen_green[@]}"} >/dev/null; then
+      seen_green+=("$slug"); protected+=("$d")
+    fi
+  done < <(printf '%s' "$entries" | sort -t $'\t' -k2,2nr)
+
+  local -a slugs=() counts=()
+  while IFS=$'\t' read -r used ts green d; do
+    [[ -n "$d" ]] || continue
+    slug="${d##*/}"
+    if ! idx="$(index_of_key "$slug" ${slugs[@]:+"${slugs[@]}"})"; then
+      idx=${#slugs[@]}; slugs+=("$slug"); counts+=(0)
+    fi
+    counts[$idx]=$(( counts[idx] + 1 ))
+    ! index_of_key "$d" ${protected[@]:+"${protected[@]}"} >/dev/null || continue
+    [[ "${counts[$idx]}" -gt "$BUILD_KEEP_COUNT" || "$used" -lt "$cutoff" ]] || continue
+    log "pruning stored build ${d#"$repo"/} (last used $(( (now - used) / 3600 ))h ago)"
     rm -rf "$d"
-  done
-  # Drop commit dirs left empty by pruning.
+  done < <(printf '%s' "$entries" | sort -t $'\t' -k1,1nr -k2,2nr)
   find "$repo" -mindepth 1 -maxdepth 1 -type d -empty -delete 2>/dev/null || true
 }
 

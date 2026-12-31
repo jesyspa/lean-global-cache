@@ -180,8 +180,10 @@ or later, because `use` adds a wildcard `safe.directory` entry.
   dangling symlink, or links to another lean-cache root. Any other `~/.elan`
   stays as it is.
 - **Build store.** `~/.cache/lean-global-cache/builds`, which `publish-build`
-  and cold builds through `lean-cache build` write. `use` prunes old entries,
-  and `prune-builds` does so on demand.
+  and cold builds through `lean-cache build` write. Per project
+  and toolchain it keeps the newest build, the newest that compiled, and the 6
+  most recently used of the last 7 days. Storing a build prunes its project,
+  `use` prunes the whole store once a day, and `prune-builds` does so on demand.
 - **Event log.** `$LOG_DIR/events.<user>.log`, with one line for each
   install, `use`, stored or restored build, `verify` run, build-slot wait and
   cold build sent to the background. `stats` summarizes it.
@@ -271,6 +273,8 @@ config file, which overrides the defaults.
 | ELAN_DIR | `LEAN_CACHE_ELAN_DIR` | `$ROOT/elan` when ROOT is configured, else your `ELAN_HOME` or `~/.elan` |
 | BIN | `LEAN_CACHE_BIN` | the running `lean-cache` |
 | BUILDS | `LEAN_CACHE_BUILDS` | `~/.cache/lean-global-cache/builds` |
+| BUILD_KEEP_COUNT | `LEAN_CACHE_BUILD_KEEP_COUNT` | `6` recently used builds per project and toolchain |
+| BUILD_KEEP_DAYS | `LEAN_CACHE_BUILD_KEEP_DAYS` | `7` days that an unused build stays |
 | INSTALL_LAKE_SHIM | `LEAN_CACHE_INSTALL_LAKE_SHIM` | `0` |
 | BUILD_RUNNER | `LEAN_CACHE_BUILD_RUNNER` | empty: no runner. Set the variable to an empty value to turn a configured runner off |
 | LOG_DIR | `LEAN_CACHE_LOG_DIR` | `$ROOT/log` |

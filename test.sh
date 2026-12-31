@@ -1346,6 +1346,22 @@ check "rotation drops non-latest past window"    "no"  "$(exists "$RB/oldcommit/
 check "rotation keeps lone latest even if old"   "yes" "$(exists "$RB/loneold/v8-8-8")"
 check "rotation removes emptied commit dir"      "no"  "$(exists "$RB/oldcommit")"
 
+echo "== store size is bounded by recent use (hermetic) =="
+STUB="$TMP/stub"; write_lake_stub "$STUB"
+P="$TMP/bounded"; new_lake_project "$P" v4.31.0 A 'def a := 1'
+mkdir -p "$P/.lake/build/lib"; printf 'OLE' > "$P/.lake/build/lib/A.olean"
+PATH="$STUB:$PATH" "$CLI" publish-build "$P" >/dev/null 2>&1
+base="$(gitc "$P" rev-parse HEAD)"
+bm="$(grep -Rl "^commit=$base$" "$LEAN_CACHE_BUILDS")"; RB="${bm%/*/*/*}"; bslug="${bm%/*}"; bslug="${bslug##*/}"
+sed -i "s/^published_at=.*/published_at=$(( $(date +%s) - 6 * 86400 ))/" "$bm"
+for age in 1 2 3 4 5; do mkbuild "$RB" "wip$age" "$bslug" "$age"; done
+"$CLI" seed-build "$P" >/dev/null 2>&1
+gitq "$P" commit -q --allow-empty -m next
+PATH="$STUB:$PATH" LEAN_CACHE_BUILD_KEEP_COUNT=3 "$CLI" publish-build "$P" >/dev/null 2>&1
+check "publishing bounds the entries of a project" "3" "$(find "$RB" -name .seed-manifest | wc -l | tr -d ' ')"
+check "a build seeded from recently stays"         "yes" "$(exists "$RB/$base/$bslug")"
+check "the least recently used builds go"          "no" "$(exists "$RB/wip2/$bslug")"
+
 echo "== opportunistic prune on use (hermetic) =="
 # `use` rotates the whole build store at most once a day, guarded by a stamp
 # file, so a store that stops being published to doesn't accumulate stale

@@ -10,7 +10,7 @@
 #
 # Effect: OWNER owns everything under ROOT; GROUP can read but not write; the
 # per-file ACLs that caused the v4-30-0 "unreadable cache" incident are
-# stripped. Best run when no bot is mid-build, since anything that was
+# stripped. Best run when no account is mid-build, since anything that was
 # (incorrectly) writing into the cache will start failing afterwards.
 set -euo pipefail
 

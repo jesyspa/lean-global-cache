@@ -13,8 +13,8 @@
 #
 # `lean-cache clean` is a no-op off a Lake project and when there's no build to
 # remove, so this is safe to run unconditionally; the `lean` tag already gates
-# it to repos where it's relevant. Runs as the bot/tenant user on its own
+# it to repos where it's relevant. Runs as the tenant account on its own
 # worktree — no sudo.
 set -euo pipefail
 
-exec /opt/bots/bin/lean-cache clean
+exec /opt/moonwell/bin/lean-cache clean

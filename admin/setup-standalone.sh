@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # admin/setup-standalone.sh — ONE-SHOT root setup for a standalone (non-fleet)
 # shared lean-global-cache, with autoupdate. Stands the whole thing up by
-# itself: no bots-host, no hostbot, no /opt/bots, no deploy-handler.
+# itself: no bots-host, no hostbot, no /opt/moonwell, no deploy-handler.
 #
 # What it does (all idempotent — safe to re-run):
 #   1. Creates a dedicated owner system user (the single writer).

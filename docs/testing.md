@@ -7,13 +7,13 @@ network. `test-real-lean.sh` builds with a real Lean toolchain.
 ## Where it runs
 
 Both scripts need only bash, git, python3 and coreutils, and CI
-(`.github/workflows/ci.yml`) runs both on Linux. On a managed bots host, both
+(`.github/workflows/ci.yml`) runs both on Linux. On a managed moonwell host, both
 re-run themselves inside a private scratch directory (`private-scratch`);
 elsewhere they run directly.
 
 ## Tiers
 
-`test.sh` runs the push tier by default, which is what CI and deploys run. `BOTS_RUN_SLOW=1 ./test.sh` adds the nightly tier for full
+`test.sh` runs the push tier by default, which is what CI and deploys run. `MOONWELL_RUN_SLOW=1 ./test.sh` adds the nightly tier for full
 coverage. The push tier ends by saying how many cases it deferred.
 
 Two markers put a case in the nightly tier:

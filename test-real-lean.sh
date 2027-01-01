@@ -3,8 +3,8 @@
 # Runs real Lake/Lean with isolated HOME, cache and projects; downloads nothing.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-_scratch_bin="${BOTS_LIB:-/opt/bots/lib}/../bin/private-scratch"
-_scratch_py="${BOTS_HOST_SOURCE_ROOT:-${BOTS_LIB:-/opt/bots/lib}}/substrate/testkit/private_scratch.py"
+_scratch_bin="${MOONWELL_LIB:-/opt/moonwell/lib}/../bin/private-scratch"
+_scratch_py="${MOONWELL_HOST_SOURCE_ROOT:-${MOONWELL_LIB:-/opt/moonwell/lib}}/substrate/testkit/private_scratch.py"
 _private_scratch=()
 if [[ -x "$_scratch_bin" ]]; then
   _private_scratch=("$_scratch_bin")
@@ -13,7 +13,7 @@ elif [[ -f "$_scratch_py" ]]; then
   _private_scratch=(python3 -I "$_scratch_py")
 fi
 if (( ${#_private_scratch[@]} )); then
-  if [[ -z "${BOTS_PRIVATE_SCRATCH:-}" ]]; then
+  if [[ -z "${MOONWELL_PRIVATE_SCRATCH:-}" ]]; then
       exec "${_private_scratch[@]}" run -- bash "$SCRIPT_DIR/test-real-lean.sh" "$@"
   fi
   "${_private_scratch[@]}" verify

@@ -9,16 +9,16 @@
 # forces one group at a time when a failure needs untangling.
 #
 # Two tiers, as in the rest of the fleet: the deploy gate runs the fast tier;
-# a nightly runner sets BOTS_RUN_SLOW=1 for full coverage. See docs/testing.md.
+# a nightly runner sets MOONWELL_RUN_SLOW=1 for full coverage. See docs/testing.md.
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-[[ "${BOTS_TEST_KIND:-}" != integration ]] || exit 0
+[[ "${MOONWELL_TEST_KIND:-}" != integration ]] || exit 0
 # A managed host provides private-scratch: the suite then runs in its context
 # (docs/substrate/testing.md). Elsewhere, such as CI or a user's machine, the
 # suite runs directly.
-_scratch_bin="${BOTS_LIB:-/opt/bots/lib}/../bin/private-scratch"
-_scratch_py="${BOTS_HOST_SOURCE_ROOT:-${BOTS_LIB:-/opt/bots/lib}}/substrate/testkit/private_scratch.py"
+_scratch_bin="${MOONWELL_LIB:-/opt/moonwell/lib}/../bin/private-scratch"
+_scratch_py="${MOONWELL_HOST_SOURCE_ROOT:-${MOONWELL_LIB:-/opt/moonwell/lib}}/substrate/testkit/private_scratch.py"
 _private_scratch=()
 if [[ -x "$_scratch_bin" ]]; then
   _private_scratch=("$_scratch_bin")
@@ -27,7 +27,7 @@ elif [[ -f "$_scratch_py" ]]; then
   _private_scratch=(python3 -I "$_scratch_py")
 fi
 if (( ${#_private_scratch[@]} )); then
-  if [[ -z "${BOTS_PRIVATE_SCRATCH:-}" ]]; then
+  if [[ -z "${MOONWELL_PRIVATE_SCRATCH:-}" ]]; then
       exec "${_private_scratch[@]}" run -- bash "$REPO_DIR/test.sh" "$@"
   fi
   "${_private_scratch[@]}" verify
@@ -49,7 +49,7 @@ unset CLAUDE_BASH_MODE CLAUDECODE
 # every caller's.
 umask 022
 
-RUN_SLOW="${BOTS_RUN_SLOW:-0}"
+RUN_SLOW="${MOONWELL_RUN_SLOW:-0}"
 fail=0
 note() { echo "  $*"; }
 check() { # check <description> <expected> <actual>
@@ -58,7 +58,7 @@ check() { # check <description> <expected> <actual>
 }
 # Guard for a case whose end-to-end round-trip through the real CLI costs more
 # than the deploy gate should pay for it. `slow <what> || { ... }` skips the body
-# unless BOTS_RUN_SLOW=1.
+# unless MOONWELL_RUN_SLOW=1.
 slow() {
   [[ "$RUN_SLOW" == 1 ]] && return 0
   note "skip (nightly): $1"; return 1
@@ -2300,7 +2300,7 @@ done
 echo
 if [[ "$RUN_SLOW" != 1 ]]; then
   skipped="$(cat "$OUT"/*.log | grep -c 'skip (nightly):' || true)"
-  echo "nightly tier not run: ${#NIGHTLY_SUITES[@]} group(s), $skipped case(s) — BOTS_RUN_SLOW=1 runs them"
+  echo "nightly tier not run: ${#NIGHTLY_SUITES[@]} group(s), $skipped case(s) — MOONWELL_RUN_SLOW=1 runs them"
 fi
 if [[ "$fail" -eq 0 ]]; then echo "ALL TESTS PASSED"; else echo "TESTS FAILED"; fi
 exit "$fail"

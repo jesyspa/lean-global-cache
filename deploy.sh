@@ -20,19 +20,19 @@ if [[ "$(id -un)" != "$OWNER" ]]; then
   exit 1
 fi
 
-# A handler deploy (BOTS_DEPLOY_OUT set) writes shared-bin entries into the
+# A handler deploy (MOONWELL_DEPLOY_OUT set) writes shared-bin entries into the
 # output tree, which the handler publishes into the host stage; the live
-# /opt/bots/bin is never written. Entries absent from the tree are removed on
+# /opt/moonwell/bin is never written. Entries absent from the tree are removed on
 # publish, so the shim-removal step below only acts on the single-user path.
 BIN_DST="$BIN"
 HANDLER_DEPLOY=0
-if [[ -n "${BOTS_DEPLOY_OUT:-}" && "$BIN" == /opt/bots/bin/* ]]; then
+if [[ -n "${MOONWELL_DEPLOY_OUT:-}" && "$BIN" == /opt/bots/bin/* ]]; then
   HANDLER_DEPLOY=1
-  BIN_DST="$BOTS_DEPLOY_OUT/bin/${BIN#/opt/bots/bin/}"
+  BIN_DST="$MOONWELL_DEPLOY_OUT/bin/${BIN#/opt/bots/bin/}"
 fi
 
-if [[ -n "${BOTS_DEPLOY_OUT:-}" ]]; then
-  bots-output emit "$REPO_DIR" "$BOTS_DEPLOY_OUT"
+if [[ -n "${MOONWELL_DEPLOY_OUT:-}" ]]; then
+  bots-output emit "$REPO_DIR" "$MOONWELL_DEPLOY_OUT"
   bots-output config-install install --source "$REPO_DIR" --owner lean-global-cache
 fi
 

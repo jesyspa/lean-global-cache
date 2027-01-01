@@ -680,7 +680,7 @@ acquire_build_slot() { # arg: message prefix
       # Open the lock coping with fs.protected_regular (>=1; this host runs 1,
       # Arch default is 2). With that sysctl on, opening an *existing* file owned
       # by another user in the sticky world-writable /tmp with O_CREAT fails
-      # EACCES even at mode 0666 — so a bot that owns neither slot lock (both
+      # EACCES even at mode 0666 — so an account that owns neither slot lock (both
       # created by other users) could otherwise open neither and would silently
       # defeat the whole policy. flock(2) takes LOCK_EX on a read-only fd fine,
       # so open an already-present lock read-only (no O_CREAT); only create an

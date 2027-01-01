@@ -594,7 +594,7 @@ otherwise it removes a shim it finds there. It creates `ROOT`, `ROOT/lakes`,
 `ROOT/elan` (mode `2755`) and `LOG_DIR`. It installs no Mathlib versions: `use`
 does that on demand.
 
-`BOTS_DEPLOY_OUT` is a hook for the maintainer's deployment system, which depends
+`MOONWELL_DEPLOY_OUT` is a hook for the maintainer's deployment system, which depends
 on a private library. When set, `deploy.sh` calls that library and, for a `BIN`
 in the system's shared binary directory, writes the executables to the output
 directory for the system to publish. Leave it unset otherwise.

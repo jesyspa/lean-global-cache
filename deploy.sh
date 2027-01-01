@@ -32,8 +32,8 @@ if [[ -n "${MOONWELL_DEPLOY_OUT:-}" && "$BIN" == /opt/bots/bin/* ]]; then
 fi
 
 if [[ -n "${MOONWELL_DEPLOY_OUT:-}" ]]; then
-  bots-output emit "$REPO_DIR" "$MOONWELL_DEPLOY_OUT"
-  bots-output config-install install --source "$REPO_DIR" --owner lean-global-cache
+  moonwell-output emit "$REPO_DIR" "$MOONWELL_DEPLOY_OUT"
+  moonwell-output config-install install --source "$REPO_DIR" --owner lean-global-cache
 fi
 
 umask 022

@@ -10,6 +10,11 @@
 # One-time root setup (config + ownership migration) lives in admin/ and is
 # NOT run here — see admin/README.md. deploy.sh never needs root.
 set -euo pipefail
+# TODO: remove by 2027-01-04T18:00+00:00
+for old in "${!BOTS_@}"; do
+    new=MOONWELL_${old#BOTS_}
+    [[ -v $new ]] || export "$new=${!old}"
+done
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/config.sh
